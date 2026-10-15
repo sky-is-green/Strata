@@ -57,7 +57,8 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, TemplateRequestError,  # noqa: E402
+                            anthropic_to_messages,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
                             tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
@@ -1871,6 +1872,49 @@ class StrataEngine:
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
+
+    def embed(self, ids: list[int], timeout_s: float = 1800.0) -> list[float]:
+        """The last prompt token's final hidden state, raw float32: the engine's `emb=<file>`, the decision-head
+        readout's vector (the unembedding input).  The caller holds the service FIFO."""
+        if not self.alive():
+            raise EngineDied("the engine is unavailable; this embedding was not sent")
+        with tempfile.NamedTemporaryFile(prefix="strata-emb-", suffix=".f32", delete=False) as f:
+            path = f.name
+        vec: list[float] | None = None
+        try:
+            try:
+                self.proc.stdin.write(f"GEN 1 emb={path} {','.join(str(int(t)) for t in ids)}\n")
+                self.proc.stdin.flush()
+            except OSError:                                  # the pipe is gone: the engine died (not the client)
+                raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+            deadline = time.monotonic() + timeout_s
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise self._silent("the engine did not answer an EMB request in time")
+                try:
+                    line = self.lines.get(timeout=min(left, 0.5))
+                except queue.Empty:
+                    continue
+                if line is None:
+                    raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+                if line.startswith("EMB "):
+                    dim = int(line.split()[1])
+                    vec = list(struct.unpack(f"<{dim}f", Path(path).read_bytes()))
+                    if len(vec) != dim:
+                        raise EngineDied(f"the engine wrote {len(vec)} floats for EMB {dim}")
+                elif line.startswith("DONE"):
+                    self._parse_done(line)
+                    if vec is None:
+                        raise EngineDied("the engine ended an EMB request without a vector")
+                    return vec
+                elif line.startswith("ERR"):
+                    raise ValueError(line[4:].strip())
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
     def _activity(self) -> tuple[float, int] | None:
         """#1317: (CPU seconds, I/O bytes) the engine process has used so far, or None when they cannot be read."""
@@ -3955,6 +3999,28 @@ class Service:
                   f"{el:.0f} s", flush=True)
         return now
 
+    def embed_text(self, content: str, normalize: int | None = None) -> tuple[list[float], int]:
+        """POST /embedding, /v1/embeddings: the content's last-token hidden state (the decision-head readout's
+        vector, also the unembedding input), raw float32.  `normalize`: 2 = L2, -1/None = raw.  ValueError (a 400)
+        for an empty content or one longer than the context; the caller holds nothing (this takes the FIFO)."""
+        ids = self.tok.encode(content, parse_special=True)
+        if not ids:
+            raise ValueError("the content has no tokens")
+        if not callable(getattr(self.engine, "embed", None)):
+            raise ValueError("this engine cannot embed (an older build without emb=)")
+        ctx = self.reported_ctx()
+        if ctx > 0 and len(ids) > max(1, ctx - 1):
+            raise ValueError(f"the content is {len(ids)} tokens; the context is {ctx}")
+        self.last_request_at = time.time()
+        with self.fifo:
+            self.ensure_loaded()
+            vec = self.engine.embed(ids)
+        if normalize == 2:
+            s = math.sqrt(sum(float(v) * float(v) for v in vec))
+            if s > 0:
+                vec = [float(v) / s for v in vec]
+        return vec, len(ids)
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
         ka = self.keep_awake
@@ -5139,6 +5205,50 @@ def make_handler(svc: Service):
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
+        def _apply_template(self, req):
+            """llama.cpp-compatible /apply-template: the model's own chat template, rendered (the decision-head
+            study's scripts call this to build a judge prompt before embedding it)."""
+            msgs = req.get("messages")
+            if not isinstance(msgs, list) or not msgs:
+                raise ValueError("messages: a non-empty list")
+            kwargs = req.get("chat_template_kwargs")
+            kwargs = kwargs if isinstance(kwargs, dict) else {}
+            tools = req.get("tools")
+            try:
+                prompt = svc.template.render(msgs, tools=tools,
+                                             add_generation_prompt=bool(req.get("add_generation_prompt", True)),
+                                             **kwargs)
+            except TemplateRequestError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, {"prompt": prompt})
+
+        def _embeddings(self, req, path):
+            """Text embeddings: the content's last-token hidden state.  /embedding answers llama.cpp's shape (a list
+            of results, `embedding` a list of vectors), /v1/embeddings the OpenAI one."""
+            content = req.get("content") if isinstance(req.get("content"), str) else None
+            if content is None:
+                inp = req.get("input")
+                if isinstance(inp, list):
+                    if len(inp) != 1 or not isinstance(inp[0], str):
+                        raise ValueError("input: one string (the engine embeds one prompt at a time)")
+                    inp = inp[0]
+                if not isinstance(inp, str):
+                    raise ValueError("content (llama.cpp) or input (OpenAI): a string")
+                content = inp
+            norm = req.get("embd_normalize")
+            if norm is None and path == "/v1/embeddings":
+                norm = 2                                     # OpenAI embeddings come out unit-norm by default
+            if norm is not None and norm not in (-1, 0, 2):
+                raise ValueError("embd_normalize: -1 (none) or 2 (L2)")
+            vec, n = svc.embed_text(content, norm)
+            if path == "/embedding":
+                self._json(200, [{"embedding": [vec], "index": 0}])
+            else:
+                self._json(200, {"object": "list", "model": req.get("model") or svc.model,
+                                 "data": [{"object": "embedding", "index": 0, "embedding": vec}],
+                                 "usage": {"prompt_tokens": n, "total_tokens": n}})
+
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
             if path.startswith("/fonts/"):
@@ -5414,6 +5524,10 @@ def make_handler(svc: Service):
                     self._anthropic(req)
                 elif path == "/v1/messages/count_tokens":
                     self._count_tokens(req)
+                elif path == "/apply-template":
+                    self._apply_template(req)
+                elif path in ("/embedding", "/v1/embeddings"):
+                    self._embeddings(req, path)
                 elif path == "/v1/images/generations":
                     self._images(req)
                 else:
