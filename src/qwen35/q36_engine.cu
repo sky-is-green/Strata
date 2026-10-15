@@ -2819,6 +2819,64 @@ int serve(Engine& E) {
             lines.pop_front();
         }
         if (line.empty()) continue;
+        if (line.rfind("EMB ", 0) == 0) {   // the last token's final hidden state, for readout heads (opt-in: no
+            // GEN/EMB line shares a path, so the default path is untouched).  Runs the prompt and writes N float32
+            // (post output_norm) to <file>; `norm=l2` writes the L2-normalized copy instead.
+            char* p = const_cast<char*>(line.c_str()) + 4;
+            std::string path;
+            bool l2 = false;
+            for (;;) {
+                while (*p == ' ') ++p;
+                const char* st0 = p;
+                while (*p && *p != ' ') ++p;
+                const std::string tk(st0, (size_t) (p - st0));
+                const size_t eq = tk.find('=');
+                if (tk.empty() || eq == std::string::npos) { p = const_cast<char*>(st0); break; }
+                const std::string key = tk.substr(0, eq);
+                const char* v = tk.c_str() + eq + 1;
+                if (key == "path") path = v;
+                else if (key == "norm" && std::string(v) == "l2") l2 = true;
+            }
+            const std::vector<int32_t> ids = parse_ids(p);
+            if (path.empty() || ids.empty()) {
+                std::printf("ERR expected: EMB path=<file> [norm=l2] <id,id,...>\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if ((int64_t) ids.size() > E.ctx) {
+                std::printf("ERR prompt (%zu tokens) exceeds the context (%d)\n", ids.size(), E.ctx);
+                std::fflush(stdout);
+                continue;
+            }
+            bool bad = false;
+            for (int32_t t : ids) bad |= t < 0 || t >= (int32_t) E.m->g.n_vocab;
+            if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); std::fflush(stdout); continue; }
+            E.reset();
+            live.clear();
+            E.process(ids.data(), (int64_t) ids.size(), [](int64_t) {});
+            live.insert(live.end(), ids.begin(), ids.end());   // the state holds the prompt, as a GEN would leave it
+            const int N = (int) E.m->g.n_embd;
+            std::vector<float> hv((size_t) N);
+            CK(cudaMemcpyAsync(hv.data(), E.hlast, (size_t) N * 4, cudaMemcpyDeviceToHost, E.st));
+            CK(cudaStreamSynchronize(E.st));
+            if (l2) {
+                double s = 0;
+                for (float v : hv) s += (double) v * v;
+                const float inv = s > 0 ? (float) (1.0 / std::sqrt(s)) : 0.f;
+                for (float& v : hv) v *= inv;
+            }
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            if (!f) {
+                std::printf("ERR cannot write %s\n", path.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            std::fwrite(hv.data(), 4, (size_t) N, f);
+            std::fclose(f);
+            std::printf("EMB %d %s\n", N, path.c_str());
+            std::fflush(stdout);
+            continue;
+        }
         if (line.rfind("GEN ", 0) != 0) {
             std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");
             std::fflush(stdout);
