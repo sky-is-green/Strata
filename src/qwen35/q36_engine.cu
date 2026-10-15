@@ -1295,6 +1295,21 @@ struct Engine {
     int64_t probe_pos = 0;
     bool probe_have = false;
     long long probe_n = 0;
+    // The EOT byte-logit dump, the distillation-target half of arXiv:2609.12303 (opt-in, measurement/training
+    // only): STRATA_Q36_LOGIT_DUMP=<file> with STRATA_Q36_BYTE_TABLE=<byte-table.bin from tools/byte_table.py>.
+    // Every prompt row whose continuation is known writes one record: the gold token, its probability, the exact
+    // byte-string probability and the End-Of-Token byte distributions along its bytes (tools/byte_table.py --verify
+    // checks the identity product(dist) == p_exact).  A table without the EOT slot gives Marginalize-It instead.
+    std::FILE* logit_dump = nullptr;
+    std::vector<int16_t> bt;             // vocab x width: bytes 0..255, 256 = EOT, -1 padding
+    std::vector<uint8_t> bt_rows;        // rows per token (bytes + EOT slot when the table has one)
+    std::vector<uint8_t> bt_blen;        // the token's true byte length
+    int bt_w = 0, bt_vocab = 0, bt_eot = 0, bt_nsym = 256;
+    std::vector<float> dump_lg, dump_probs, dump_acc;   // host: one group's logits, probabilities, one accumulator
+    std::vector<int32_t> dump_alive;
+    float* dump_logits_dev = nullptr;                   // its own head output: `logits`/`pick` keep their meaning
+    int32_t* dump_pick_dev = nullptr;
+    long long dump_rows = 0;
     // The ablation arm (measurement only: the outputs change, the node costs are read off the step).  Each flag
     // drops one correction / router node (or swaps top-k for a trivial fill) so the graph replay's difference to
     // the full arm is that node's own cost.
@@ -1373,8 +1388,61 @@ struct Engine {
                 std::exit(1);
             }
         }
+        if (const char* dp = std::getenv("STRATA_Q36_LOGIT_DUMP")) {   // host-side: see the members' note
+            const char* tf = std::getenv("STRATA_Q36_BYTE_TABLE");
+            if (tf == nullptr) {
+                std::fprintf(stderr, "strata-q36: STRATA_Q36_LOGIT_DUMP needs STRATA_Q36_BYTE_TABLE "
+                                     "(byte_table.py --out byte-table.bin)\n");
+                std::exit(1);
+            }
+            std::FILE* f = std::fopen(tf, "rb");
+            char magic[4] = {};
+            uint32_t vocab = 0, width = 0, eot = 0;
+            if (f == nullptr || std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "SBT1", 4) != 0 ||
+                std::fread(&vocab, 4, 1, f) != 1 || std::fread(&width, 4, 1, f) != 1 || std::fread(&eot, 4, 1, f) != 1 ||
+                vocab != (uint32_t) g.n_vocab || width < 1 || width > 255) {
+                std::fprintf(stderr, "strata-q36: %s is not a byte table for this model (%u tokens vs %lld)\n", tf,
+                             vocab, (long long) g.n_vocab);
+                std::exit(1);
+            }
+            bt.resize((size_t) vocab * width);
+            if (std::fread(bt.data(), 2, bt.size(), f) != bt.size()) {
+                std::fprintf(stderr, "strata-q36: %s is short\n", tf);
+                std::exit(1);
+            }
+            std::fclose(f);
+            bt_vocab = (int) vocab;
+            bt_w = (int) width;
+            bt_eot = eot ? 1 : 0;
+            bt_nsym = 256 + bt_eot;
+            bt_rows.resize(vocab);
+            bt_blen.resize(vocab);
+            for (size_t v = 0; v < vocab; ++v) {
+                int n = 0;
+                while (n < bt_w && bt[v * bt_w + n] >= 0) ++n;
+                bt_rows[v] = (uint8_t) n;
+                bt_blen[v] = (uint8_t) (n - bt_eot);
+            }
+            logit_dump = std::fopen(dp, "wb");
+            if (!logit_dump) {
+                std::fprintf(stderr, "strata-q36: cannot write the logit dump %s\n", dp);
+                std::exit(1);
+            }
+            char dh[4] = {'S', 'B', 'D', '1'};
+            uint32_t nsym = (uint32_t) bt_nsym;
+            std::fwrite(dh, 1, 4, logit_dump);
+            std::fwrite(&nsym, 4, 1, logit_dump);
+            dump_lg.resize(vocab);
+            dump_probs.resize(vocab);
+            dump_acc.resize((size_t) bt_nsym);
+            dump_alive.reserve(vocab);
+        }
         x = dalloc(T * N); h = dalloc(T * N); y = dalloc(T * N); hmain = dalloc(T * N); hlast = dalloc(N);
         if (mtp_probe) probe_hd = dalloc(N);
+        if (logit_dump) {
+            dump_logits_dev = dalloc((size_t) kVerify * g.n_vocab);
+            dump_pick_dev = dalloc_t<int32_t>(kVerify);
+        }
         if (m->sc_loaded) {
             sc_x = dalloc(2 * N); sc_z = dalloc((size_t) m->sc_width); sc_out = dalloc(N); sc_hn = dalloc(N);
             sc_e = dalloc(N); sc_tok = dalloc_t<int32_t>(1);
@@ -2327,6 +2395,7 @@ struct Engine {
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             forward(T, pos, i + T == n ? 1 : 0, false, false);
+            if (logit_dump && T > (i + T == n ? 1 : 0)) logit_dump_chunk(toks + i, T, i + T == n);
             if (m->has_mtp && mtp_d > 0) {
                 // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
                 CK(cudaMemcpyAsync(mtp_seed(), hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
@@ -2507,6 +2576,78 @@ struct Engine {
         std::fwrite(rec, 4, 2, mtp_probe);
         std::fwrite(&at, 8, 1, mtp_probe);
         if (++probe_n % 128 == 0) std::fflush(mtp_probe);
+    }
+    /// One prompt chunk's rows whose continuation is known: the head over groups of kVerify rows, softmax, the
+    /// byte conversion, one record per row (see the members' note; `toks[t + 1]` is row t's continuation).
+    void logit_dump_chunk(const int32_t* toks, int chunk_T, bool last_chunk) {
+        const int N = (int) m->g.n_embd;
+        const int rows = chunk_T - (last_chunk ? 1 : 0);
+        for (int t = 0; t < rows; t += kVerify) {
+            const int G = std::min(kVerify, rows - t);
+            head_rows(hmain + (size_t) t * N, G, dump_logits_dev, dump_pick_dev);
+            CK(cudaMemcpyAsync(dump_lg.data(), dump_logits_dev, (size_t) G * (size_t) m->g.n_vocab * 4,
+                               cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            for (int g = 0; g < G; ++g)
+                logit_dump_record(toks[t + g + 1], dump_lg.data() + (size_t) g * (size_t) m->g.n_vocab);
+        }
+    }
+    /// One record: the gold token, its probability, the exact byte-string probability, and the byte
+    /// distributions along its bytes (End-Of-Token when the table has the slot, Marginalize-It otherwise).
+    void logit_dump_record(int32_t next_tok, const float* lg) {
+        const int nv = (int) m->g.n_vocab;
+        float mx = lg[0];
+        for (int v = 1; v < nv; ++v) mx = std::max(mx, lg[v]);
+        double sum = 0;
+        for (int v = 0; v < nv; ++v) {
+            const float p = std::exp(lg[v] - mx);
+            dump_probs[(size_t) v] = p;
+            sum += p;
+        }
+        const float inv = (float) (1.0 / sum);
+        for (int v = 0; v < nv; ++v) dump_probs[(size_t) v] *= inv;
+
+        const int rows = bt_rows[next_tok];
+        const int blen = bt_blen[next_tok];
+        const int16_t* gold = bt.data() + (size_t) next_tok * bt_w;
+        double p_exact = 0;
+        for (int v = 0; v < bt_vocab; ++v) {
+            if (bt_blen[v] != blen) continue;
+            bool same = true;
+            for (int k = 0; k < blen && same; ++k) same = bt[(size_t) v * bt_w + k] == gold[k];
+            if (same) p_exact += dump_probs[(size_t) v];
+        }
+        const float p_token = dump_probs[(size_t) next_tok];
+
+        dump_alive.clear();
+        for (int v = 0; v < bt_vocab; ++v)
+            if (bt_rows[v] > 0) dump_alive.push_back(v);
+        std::vector<__half> dist((size_t) rows * (size_t) bt_nsym);
+        for (int k = 0; k < rows; ++k) {
+            std::fill(dump_acc.begin(), dump_acc.end(), 0.f);
+            for (int32_t v : dump_alive)
+                if (bt_rows[v] > k) dump_acc[(size_t) bt[(size_t) v * bt_w + k]] += dump_probs[(size_t) v];
+            float tot = 0;
+            for (int b = 0; b < bt_nsym; ++b) tot += dump_acc[(size_t) b];
+            const float scale = tot > 0 ? 1.f / tot : 0.f;
+            for (int b = 0; b < bt_nsym; ++b)
+                dist[(size_t) k * (size_t) bt_nsym + (size_t) b] = __float2half(dump_acc[(size_t) b] * scale);
+            size_t w = 0;
+            for (size_t i = 0; i < dump_alive.size(); ++i) {
+                const int32_t v = dump_alive[i];
+                if (bt_rows[v] > k + 1 && bt[(size_t) v * bt_w + k] == gold[k]) dump_alive[w++] = v;
+            }
+            dump_alive.resize(w);
+        }
+        struct Rec {
+            int32_t tok;
+            float p_tok;
+            float p_exact;
+            int32_t rows;
+        } rec = {next_tok, p_token, (float) p_exact, rows};
+        std::fwrite(&rec, sizeof rec, 1, logit_dump);
+        std::fwrite(dist.data(), sizeof(__half), dist.size(), logit_dump);
+        if (++dump_rows % 256 == 0) std::fflush(logit_dump);
     }
     void mtp_probe_dump(int32_t tok, const float* h) {   // the T = 1 step: the pick is already in `pick`
         mtp_probe_dump(tok, greedy(), h, pos);
