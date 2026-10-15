@@ -10668,6 +10668,9 @@ int main(int argc, char** argv) {
             int req_penalty_last_n = 0;
             std::string req_bias_text;
             bool req_bias_present = false;
+            // emb=<file>: write the last prompt token's head input (the unembedding input, the decision-head
+            // readout's vector) to <file> and end the request without emitting tokens.  One-shot: no checkpoint.
+            std::string req_emb_path;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
             // ckpt=0: a one-shot call whose turn no later request extends.  No checkpoint at its last turn boundary
             // (so no split there) nor every --prompt-cache-every tokens, and its session is neither continued nor
@@ -10700,6 +10703,7 @@ int main(int argc, char** argv) {
                     const std::string key = tok.substr(0, eq);
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
+                    else if (key == "emb") req_emb_path = tok.substr(eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
@@ -10729,6 +10733,11 @@ int main(int argc, char** argv) {
                     }
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
+            }
+            if (!req_emb_path.empty()) req_ckpt = 0;   // a one-shot hidden-state read: nothing to continue
+            if (!req_emb_path.empty() && (geni || o.batch > 0)) {
+                std::printf("ERR emb: text requests only, without --batch\n");
+                continue;
             }
             std::vector<float> req_bias;
             std::string bias_error;
@@ -11934,6 +11943,7 @@ int main(int argc, char** argv) {
             bool pl_ran = false;
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
             const char* pl_serial = !pl_want ? nullptr
+                                  : !req_emb_path.empty() ? "an EMB request (its vector is the serial loop's first window)"
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
                                   : mtp.coupled() ? "coupled draft sampling" : nullptr;
             if (pl_serial != nullptr) {   // said once per reason
@@ -12727,6 +12737,25 @@ int main(int argc, char** argv) {
                 draft_offered += T - 1;
                 draft_accepted += a;
                 first_window = false;
+                if (!req_emb_path.empty()) {
+                    // EMB: the first window's row 0 is the prompt's last token, so its head input (the unembedding
+                    // input, after the output mixer and norm) is the decision-head readout's vector.  Raw float32,
+                    // n_embd floats; the request ends here without emitting a token.
+                    std::vector<float> hv((size_t) g.n_embd);
+                    if (!ver.copy_head_mixed(0, hv.data())) {
+                        std::printf("ERR emb: the head input could not be read\n");
+                    } else if (std::FILE* f = std::fopen(req_emb_path.c_str(), "wb")) {
+                        const size_t wrote = std::fwrite(hv.data(), sizeof(float), hv.size(), f);
+                        std::fclose(f);
+                        if (wrote == hv.size()) std::printf("EMB %d %s\n", (int) g.n_embd, req_emb_path.c_str());
+                        else std::printf("ERR emb: a short write to %s\n", req_emb_path.c_str());
+                    } else {
+                        std::printf("ERR emb: cannot write %s\n", req_emb_path.c_str());
+                    }
+                    std::fflush(stdout);
+                    finish = "emb";
+                    break;
+                }
                 bool eos = false;
                 for (int i = 0; i <= a && produced_n < max_new && !eos; ++i) {
                     std::printf("T %d\n", (int) outv[(size_t) i]);
