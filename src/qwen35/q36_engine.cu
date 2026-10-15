@@ -1310,6 +1310,23 @@ struct Engine {
     float* dump_logits_dev = nullptr;                   // its own head output: `logits`/`pick` keep their meaning
     int32_t* dump_pick_dev = nullptr;
     long long dump_rows = 0;
+    // The JEV decision head (opt-in): STRATA_Q36_JEV_HEAD=<head.bin from decision-heads-work/head_bin.py>.  An EMB
+    // request then answers "EMB <dim> <file> <p_correct>": the last prompt token's hidden state through the
+    // closed-form readout the head carries (ridge on standardised features + Platt).  The vector is the same one
+    // the head was fit on (the normed hidden the unembedding reads), so the fit path and the serve path agree.
+    std::vector<float> jh_w, jh_mu, jh_sd;
+    float jh_b = 0.f, jh_a = 0.f, jh_c = 0.f;
+    int jh_dim = 0;
+    bool jh_ok = false;
+    /// The readout: true when a head is loaded and `n` matches it; p = sigmoid(a * (w.(h-mu)/sd + b) + c).
+    bool jh_readout(const float* h, int n, double& p) const {
+        if (!jh_ok || n != jh_dim) return false;
+        double z = (double) jh_b;
+        for (int i = 0; i < n; ++i)
+            z += (double) jh_w[(size_t) i] * (((double) h[i] - (double) jh_mu[(size_t) i]) / (double) jh_sd[(size_t) i]);
+        p = 1.0 / (1.0 + std::exp(-((double) jh_a * z + (double) jh_c)));
+        return true;
+    }
     // The ablation arm (measurement only: the outputs change, the node costs are read off the step).  Each flag
     // drops one correction / router node (or swaps top-k for a trivial fill) so the graph replay's difference to
     // the full arm is that node's own cost.
@@ -1432,10 +1449,34 @@ struct Engine {
             uint32_t nsym = (uint32_t) bt_nsym;
             std::fwrite(dh, 1, 4, logit_dump);
             std::fwrite(&nsym, 4, 1, logit_dump);
-            dump_lg.resize(vocab);
+            dump_lg.resize((size_t) kVerify * (size_t) vocab);
             dump_probs.resize(vocab);
             dump_acc.resize((size_t) bt_nsym);
             dump_alive.reserve(vocab);
+        }
+        if (const char* jf = std::getenv("STRATA_Q36_JEV_HEAD")) {
+            std::FILE* f = std::fopen(jf, "rb");
+            char magic[4] = {};
+            uint32_t dim = 0, flags = 0;
+            if (f == nullptr || std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "SJH1", 4) != 0 ||
+                std::fread(&dim, 4, 1, f) != 1 || std::fread(&flags, 4, 1, f) != 1 ||
+                dim != (uint32_t) g.n_embd) {
+                std::fprintf(stderr, "strata-q36: %s is not a decision head for this model (dim %u vs %lld)\n", jf,
+                             dim, (long long) g.n_embd);
+                std::exit(1);
+            }
+            jh_w.resize(dim); jh_mu.resize(dim); jh_sd.resize(dim);
+            if (std::fread(jh_w.data(), 4, dim, f) != dim || std::fread(jh_mu.data(), 4, dim, f) != dim ||
+                std::fread(jh_sd.data(), 4, dim, f) != dim || std::fread(&jh_b, 4, 1, f) != 1 ||
+                std::fread(&jh_a, 4, 1, f) != 1 || std::fread(&jh_c, 4, 1, f) != 1) {
+                std::fprintf(stderr, "strata-q36: %s is short\n", jf);
+                std::exit(1);
+            }
+            std::fclose(f);
+            jh_dim = (int) dim;
+            jh_ok = true;
+            std::fprintf(stderr, "strata-q36: decision head loaded (%d dims, platt a=%.3f c=%.3f) from %s\n",
+                         jh_dim, jh_a, jh_c, jf);
         }
         x = dalloc(T * N); h = dalloc(T * N); y = dalloc(T * N); hmain = dalloc(T * N); hlast = dalloc(N);
         if (mtp_probe) probe_hd = dalloc(N);
@@ -2584,12 +2625,18 @@ struct Engine {
         const int rows = chunk_T - (last_chunk ? 1 : 0);
         for (int t = 0; t < rows; t += kVerify) {
             const int G = std::min(kVerify, rows - t);
+            if (std::getenv("STRATA_Q36_DUMP_DEBUG") != nullptr)
+                std::fprintf(stderr, "dump: group t=%d G=%d rows=%d hmain=%p lg=%p pk=%p\n", t, G, rows,
+                             (const void*) hmain, (void*) dump_logits_dev, (void*) dump_pick_dev);
             head_rows(hmain + (size_t) t * N, G, dump_logits_dev, dump_pick_dev);
+            if (std::getenv("STRATA_Q36_DUMP_DEBUG") != nullptr) std::fprintf(stderr, "dump: head done\n");
             CK(cudaMemcpyAsync(dump_lg.data(), dump_logits_dev, (size_t) G * (size_t) m->g.n_vocab * 4,
                                cudaMemcpyDeviceToHost, st));
             CK(cudaStreamSynchronize(st));
+            if (std::getenv("STRATA_Q36_DUMP_DEBUG") != nullptr) std::fprintf(stderr, "dump: copy done\n");
             for (int g = 0; g < G; ++g)
                 logit_dump_record(toks[t + g + 1], dump_lg.data() + (size_t) g * (size_t) m->g.n_vocab);
+            if (std::getenv("STRATA_Q36_DUMP_DEBUG") != nullptr) std::fprintf(stderr, "dump: records done\n");
         }
     }
     /// One record: the gold token, its probability, the exact byte-string probability, and the byte
@@ -2962,7 +3009,8 @@ int serve(Engine& E) {
         if (line.empty()) continue;
         if (line.rfind("EMB ", 0) == 0) {   // the last token's final hidden state, for readout heads (opt-in: no
             // GEN/EMB line shares a path, so the default path is untouched).  Runs the prompt and writes N float32
-            // (post output_norm) to <file>; `norm=l2` writes the L2-normalized copy instead.
+            // (post output_norm) to <file>; `norm=l2` writes the L2-normalized copy instead.  With a decision head
+            // loaded (STRATA_Q36_JEV_HEAD) the answer also carries p_correct, computed from the raw vector.
             char* p = const_cast<char*>(line.c_str()) + 4;
             std::string path;
             bool l2 = false;
@@ -3000,6 +3048,8 @@ int serve(Engine& E) {
             std::vector<float> hv((size_t) N);
             CK(cudaMemcpyAsync(hv.data(), E.hlast, (size_t) N * 4, cudaMemcpyDeviceToHost, E.st));
             CK(cudaStreamSynchronize(E.st));
+            double p_correct = 0.0;
+            const bool verdict = E.jh_readout(hv.data(), N, p_correct);   // the raw vector, before norm=l2
             if (l2) {
                 double s = 0;
                 for (float v : hv) s += (double) v * v;
@@ -3014,7 +3064,8 @@ int serve(Engine& E) {
             }
             std::fwrite(hv.data(), 4, (size_t) N, f);
             std::fclose(f);
-            std::printf("EMB %d %s\n", N, path.c_str());
+            if (verdict) std::printf("EMB %d %s %.6f\n", N, path.c_str(), p_correct);
+            else std::printf("EMB %d %s\n", N, path.c_str());
             std::fflush(stdout);
             continue;
         }
