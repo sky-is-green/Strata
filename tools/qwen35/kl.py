@@ -89,16 +89,22 @@ def main() -> int:
             kl_ans[k].extend(d[:ans].tolist())
             top1_ans[k].extend(t1[:ans].tolist())
             per[k] = d
-            line += f"; {k}: KL {d.mean():.5f} (answer {d[:ans].mean():.5f}) top-1 {t1.mean():.3f}"
+            line += (f"; {k}: KL {d.mean():.5f} (answer {d[:ans].mean():.5f}) median {np.median(d):.5f} "
+                     f"flips>1nat {int((d > 1.0).sum())}/{len(d)} top-1 {t1.mean():.3f}")
         np.savez(out / f"{tag}.kl.npz", answer=ans, **per)
         f["strata"].unlink(missing_ok=True)
         print(line, flush=True)
     for name, K, T in (("all steps", kl, top1), ("answers only", kl_ans, top1_ans)):
         print(f"-- {name}")
         for k in ("cpu", "strata"):
-            print(f"{k:6s} vs llama.cpp HIP: mean KL {np.mean(K[k]):.5f} (median {np.median(K[k]):.6f}, p99 "
-                  f"{np.percentile(K[k], 99):.4f}), top-1 {np.mean(T[k]):.4f} over {len(K[k])} steps")
+            arr = np.asarray(K[k])
+            print(f"{k:6s} vs llama.cpp HIP: mean KL {np.mean(arr):.5f} (median {np.median(arr):.6f}, p90 "
+                  f"{np.percentile(arr, 90):.4f}, p99 {np.percentile(arr, 99):.4f}), steps>1nat "
+                  f"{int((arr > 1.0).sum())}/{len(arr)}, top-1 {np.mean(T[k]):.4f} over {len(arr)} steps")
         print(f"ratio strata / floor: {np.mean(K['strata']) / max(np.mean(K['cpu']), 1e-12):.2f}")
+        print("NOTE: the mean is dominated by a handful of confident token flips (steps>1nat).  Read the median "
+              "and the flip count first - a single-token KL reverses this verdict outright (measured: 0.1808 vs "
+              "0.1018 in favour of the wrong model, which over 33 teacher-forced steps became 0.0569 vs 0.0935).")
     return 0
 
 
