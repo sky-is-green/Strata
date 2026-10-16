@@ -120,6 +120,7 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         if (kv_heads != 0) g.n_head_kv = kv_heads;   // the generic read above saw an array and kept the default
         g.n_expert_used = max_used;
         g.n_ff = max_ff;
+        top_k = g.n_expert_used;   // the generic read saw an array and kept 10; the per-layer values are in nem_used
         int64_t n_moe = 0;
         for (uint8_t k : g.nem_kind) n_moe += (k == ModelGeometry::kNemMoe);
         if (n_moe == 0) return bad("no MoE block in the recipe");
@@ -133,7 +134,6 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         // mamba-2: inner_size = dt_rank * head_dim with head_dim = inner_size / dt_rank, and the B/C groups divide it
         if (g.ssm_value_dim % g.ssm_v_heads || g.ssm_value_dim % g.ssm_k_heads)
             return bad("ssm.inner_size is not a multiple of ssm.time_step_rank / ssm.group_count");
-        top_k = g.n_expert_used;             // the per-layer values are in nem_used
     } else if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads) {
         return bad("ssm.inner_size != ssm.state_size * ssm.time_step_rank");
     }
@@ -187,10 +187,21 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
     return {};
 }
 
-enum class LayerKind { Gdn, Attention, Mtp };
+enum class LayerKind { Gdn, Attention, Mtp, Mamba, Moe };
 
+/// A block's kind.  The Qwen families derive it from `full_attention_interval` (Gdn / Attention, and the trailing
+/// in-file MTP block); Nemotron 3.5 carries its own per-layer recipe (`nem_kind`): a block is mamba-2, attention
+/// or a latent MoE, never two of them.  `g.nem_kind` may be empty for a geometry built by hand, in which case a
+/// Nemotron layer falls back to MoE (the layout test then still needs the recipe to have been read).
 inline LayerKind layer_kind(const ModelGeometry& g, int64_t layer) {
     if (layer >= g.n_layers) return LayerKind::Mtp;
+    if (g.family == strata::ModelFamily::NemotronHMoe && (size_t) layer < g.nem_kind.size()) {
+        switch (g.nem_kind[(size_t) layer]) {
+        case ModelGeometry::kNemMamba: return LayerKind::Mamba;
+        case ModelGeometry::kNemAttn: return LayerKind::Attention;
+        default: return LayerKind::Moe;
+        }
+    }
     return is_qsa_layer(g, layer) ? LayerKind::Attention : LayerKind::Gdn;
 }
 
@@ -201,8 +212,53 @@ struct TensorWant {
     std::vector<int64_t> shape;
 };
 
+/// Nemotron 3.5's per-block tensor table.  Every block carries `attn_norm`; then the block is mamba-2, attention
+/// or a latent MoE (the recipe in `g.nem_kind`).  MoE tensors name the per-layer expert count as -1 (any): it is
+/// the router tensor's own shape that decides it (240..496 in Bolt, never the header's global expert_count).
+inline std::vector<TensorWant> nemotron_layer_tensors(const ModelGeometry& g, int64_t layer) {
+    const LayerKind kind = layer_kind(g, layer);
+    const int64_t N = g.n_embd;
+    const int64_t DI = g.ssm_value_dim, D = g.ssm_state_size, NG = g.ssm_k_heads, DTR = g.ssm_dt_rank;
+    const int64_t DIP = 2 * DI + 2 * NG * D + DTR;   // d_in_proj, the ssm_in width
+    const int64_t XBC = DI + 2 * NG * D;             // the conv's channel count
+    const int64_t LAT = g.moe_latent > 0 ? g.moe_latent : N;
+    const int64_t FS = g.n_ff_shexp;
+    std::vector<TensorWant> t;
+    auto add = [&](const char* s, std::vector<int64_t> shape) { t.push_back({s, std::move(shape)}); };
+    add("attn_norm.weight", {N});
+    if (kind == LayerKind::Mamba) {
+        add("ssm_in.weight", {N, DIP});
+        add("ssm_in.scale", {1});
+        add("ssm_conv1d.weight", {g.ssm_d_conv, XBC});
+        add("ssm_conv1d.bias", {XBC});
+        add("ssm_dt.bias", {DTR});
+        add("ssm_a", {1, DTR});
+        add("ssm_d", {1, DTR});
+        add("ssm_norm.weight", {DI / NG, NG});
+        add("ssm_out.weight", {DI, N});
+        add("ssm_out.scale", {1});
+    } else if (kind == LayerKind::Attention) {
+        add("attn_q.weight", {N, g.n_head * g.head_dim});
+        add("attn_k.weight", {N, g.n_head_kv * g.head_dim});
+        add("attn_v.weight", {N, g.n_head_kv * g.head_dim});
+        add("attn_output.weight", {g.n_head * g.head_dim, N});
+    } else if (kind == LayerKind::Moe) {
+        const int64_t FF = (size_t) layer < g.nem_ff.size() ? (int64_t) g.nem_ff[(size_t) layer] : g.n_ff;
+        add("ffn_gate_inp.weight", {N, -1});       // [n_embd, n_expert_layer]: the expert count is the tensor's
+        add("exp_probs_b.bias", {-1});             // the gating bias, one entry per (per-layer) expert
+        add("ffn_latent_down.weight", {N, LAT});
+        add("ffn_latent_up.weight", {LAT, N});
+        add("ffn_up_exps.weight", {LAT, FF, -1});  // [latent, ff, n_expert_layer]
+        add("ffn_down_exps.weight", {FF, LAT, -1});
+        add("ffn_up_shexp.weight", {N, FS});
+        add("ffn_down_shexp.weight", {FS, N});
+    }
+    return t;
+}
+
 /// Every tensor of layer `layer` (kind from `layer_kind`), by family.
 inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t layer) {
+    if (g.family == strata::ModelFamily::NemotronHMoe) return nemotron_layer_tensors(g, layer);
     const LayerKind kind = layer_kind(g, layer);
     const int64_t N = g.n_embd, NE = g.n_expert, FF = g.n_ff, FS = g.n_ff_shexp;
     std::vector<TensorWant> t;
@@ -307,7 +363,9 @@ inline std::vector<TensorWant> global_tensors(const ModelGeometry& g) {
 }
 
 /// Whether the family's table names every blk.* tensor its files carry (then an unnamed one is an error).
-inline bool layout_table_complete(const ModelGeometry& g) { return g.family == strata::ModelFamily::Qwen35Moe; }
+inline bool layout_table_complete(const ModelGeometry& g) {
+    return g.family == strata::ModelFamily::Qwen35Moe || g.family == strata::ModelFamily::NemotronHMoe;
+}
 
 /// Checks the model `m` (all shards) against the layout table of `g`.  `checked` counts the tensors found.
 inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g, std::string& err,
@@ -323,7 +381,8 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
             return false;
         }
         bool same = t->shape.size() == shape.size();
-        for (size_t i = 0; same && i < shape.size(); ++i) same = t->shape[i] == (uint64_t) shape[i];
+        // a negative wanted dim is a wildcard: Nemotron's per-layer expert count lives in the tensor, not the table
+        for (size_t i = 0; same && i < shape.size(); ++i) same = shape[i] < 0 || t->shape[i] == (uint64_t) shape[i];
         if (!same) {
             std::string got, want;
             for (uint64_t d : t->shape) got += (got.empty() ? "" : ", ") + std::to_string(d);

@@ -14,6 +14,7 @@
 #include "strata/artifact/model_family.hpp"
 
 #include <cstdint>
+#include <vector>
 
 namespace strata::core {
 

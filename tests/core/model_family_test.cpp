@@ -108,6 +108,74 @@ bool geometry_of(const fs::path& p, strata::core::ModelGeometry& g, int64_t& k, 
     return strata::core::geometry_from_gguf(f, g, k, err);
 }
 
+// ---- Nemotron 3.5 (nemotron_h_moe): the per-layer recipe ("puzzle") and its layout table
+// A tiny 6-block model: 3 mamba-2, 1 attention, 2 latent MoE whose FF width and expert count differ (the puzzle).
+struct NemRecipe {
+    uint64_t block_count, embd, heads, key_len, experts, ff_sh, conv, state, groups, dt, inner, latent, vocab;
+    std::vector<uint64_t> kv, used, ff;   // per-block arrays: head_count_kv, expert_used_count, expert_feed_forward_length
+};
+const NemRecipe kNemTiny = {6, 64, 2, 16, 8, 48, 4, 8, 2, 4, 32, 16, 16,
+                            {0, 0, 0, 2, 0, 0}, {0, 2, 0, 0, 3, 0}, {0, 64, 0, 0, 96, 0}};
+const std::vector<uint64_t> kNemTinyExperts = {0, 4, 0, 0, 6, 0};   // the routers' own ne[1]
+
+std::vector<Kv> nem_metadata(const NemRecipe& r, const char* arch = "nemotron_h_moe") {
+    const std::string p = std::string(arch) + ".";
+    std::vector<Kv> kv = {fixture::str("general.architecture", arch),
+                          fixture::u32(p + "block_count", r.block_count),
+                          fixture::u32(p + "embedding_length", r.embd),
+                          fixture::u32(p + "attention.head_count", r.heads),
+                          fixture::u32s(p + "attention.head_count_kv", r.kv),
+                          fixture::u32(p + "attention.key_length", r.key_len),
+                          fixture::u32(p + "attention.value_length", r.key_len),
+                          fixture::u32(p + "expert_count", r.experts),
+                          fixture::u32s(p + "expert_used_count", r.used),
+                          fixture::u32s(p + "expert_feed_forward_length", r.ff),
+                          fixture::u32(p + "expert_shared_feed_forward_length", r.ff_sh),
+                          fixture::u32(p + "ssm.conv_kernel", r.conv),
+                          fixture::u32(p + "ssm.state_size", r.state),
+                          fixture::u32(p + "ssm.group_count", r.groups),
+                          fixture::u32(p + "ssm.time_step_rank", r.dt),
+                          fixture::u32(p + "ssm.inner_size", r.inner),
+                          fixture::u32(p + "moe_latent_size", r.latent)};
+    std::vector<std::string> tokens;
+    for (uint64_t i = 0; i < r.vocab; ++i) tokens.push_back("t" + std::to_string(i));
+    kv.push_back(fixture::str_array("tokenizer.ggml.tokens", tokens));
+    return kv;
+}
+
+/// The Nemotron layout table as fixtures: a wildcard dim (-1, the per-layer expert count) becomes `experts[layer]`.
+std::vector<Tensor> nem_tensors_of(const strata::core::ModelGeometry& g, const std::vector<uint64_t>& experts) {
+    std::vector<Tensor> ts;
+    uint8_t seed = 1;
+    auto add = [&](const std::string& name, const std::vector<int64_t>& shape, int64_t layer) {
+        std::vector<uint64_t> s;
+        for (int64_t d : shape) s.push_back(d < 0 ? experts[(size_t) layer] : (uint64_t) d);
+        ts.push_back({name, s, F32, seed++});
+    };
+    for (const auto& w : strata::core::global_tensors(g)) add(w.name, w.shape, 0);
+    for (int64_t l = 0; l < g.n_layers; ++l)
+        for (const auto& w : strata::core::layer_tensors(g, l)) add("blk." + std::to_string(l) + "." + w.name, w.shape, l);
+    return ts;
+}
+
+std::string nem_layout_error(const fs::path& dir, const NemRecipe& r, const std::vector<uint64_t>& experts,
+                             void (*mutate)(std::vector<Tensor>&)) {
+    const fs::path meta = dir / "nem-meta.gguf";
+    fixture::write(meta, nem_metadata(r), {});
+    strata::core::ModelGeometry g;
+    int64_t k = 0;
+    std::string err;
+    if (!geometry_of(meta, g, k, err)) return "geometry: " + err;
+    std::vector<Tensor> ts = nem_tensors_of(g, experts);
+    if (mutate) mutate(ts);
+    const fs::path model = dir / "nem-tiny.gguf";
+    fixture::write(model, nem_metadata(r), ts);
+    const strata::GgufModel m({model.string()});
+    size_t n = 0;
+    if (!strata::core::check_gguf_layout(m, g, err, &n)) return err;
+    return {};
+}
+
 std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, uint64_t vocab,
                          void (*mutate)(std::vector<Tensor>&)) {
     const fs::path meta = dir / "meta.gguf";
@@ -257,6 +325,67 @@ int main(int argc, char** argv) {
         fixture::write(wp, metadata("qwen35moe", wrong, 8), {});
         check(!geometry_of(wp, f, k, err) && err.find("ssm.inner_size") != std::string::npos,
               "an inconsistent ssm.inner_size is refused");
+    }
+    {
+        // Nemotron 3.5 (nemotron_h_moe): the per-layer recipe IS the geometry, and the layout table follows it
+        const fs::path np = d.path / "nem.gguf";
+        fixture::write(np, nem_metadata(kNemTiny), {});
+        strata::core::ModelGeometry g;
+        int64_t k = 0;
+        std::string err;
+        const bool ok = geometry_of(np, g, k, err);
+        check(ok, "Nemotron 3.5 geometry reads" + (ok ? std::string() : ": " + err));
+        check(g.family == strata::ModelFamily::NemotronHMoe && g.n_layers == 6 && g.n_embd == 64,
+              "Nemotron 3.5: 6 blocks, hidden 64");
+        check(strata::core::layer_kind(g, 0) == strata::core::LayerKind::Mamba &&
+                  strata::core::layer_kind(g, 1) == strata::core::LayerKind::Moe &&
+                  strata::core::layer_kind(g, 2) == strata::core::LayerKind::Mamba &&
+                  strata::core::layer_kind(g, 3) == strata::core::LayerKind::Attention &&
+                  strata::core::layer_kind(g, 4) == strata::core::LayerKind::Moe &&
+                  strata::core::layer_kind(g, 5) == strata::core::LayerKind::Mamba,
+              "Nemotron 3.5: mamba / MoE / mamba / attention / MoE / mamba (from the per-layer arrays)");
+        check(k == 3 && g.n_expert_used == 3 && g.n_ff == 96 && g.moe_latent == 16 && g.ssm_dt_rank == 4 &&
+                  g.n_ff_shexp == 48 && g.n_head_kv == 2 && g.head_dim == 16,
+              "Nemotron 3.5: top-k 3, widest expert FF 96, latent 16, ssm dt_rank 4, shared FF 48, attention 2 KV x16");
+        check(g.nem_ff[1] == 64 && g.nem_ff[4] == 96 && g.nem_used[1] == 2 && g.nem_used[4] == 3,
+              "Nemotron 3.5: the two MoE blocks carry their own FF width and top-k (the puzzle)");
+        check(g.n_expert == 8 && strata::core::layout_table_complete(g),
+              "Nemotron 3.5: the header's expert_count is only the upper bound; the layout table is complete");
+
+        // the layout: the router/expert tensors' wildcard dim (-1) takes each MoE layer's own expert count
+        const std::string le = nem_layout_error(d.path, kNemTiny, kNemTinyExperts, nullptr);
+        check(le.empty(), "a complete Nemotron 3.5 file passes its layout" + (le.empty() ? std::string() : ": " + le));
+        const std::string lw = nem_layout_error(d.path, kNemTiny, kNemTinyExperts, [](std::vector<Tensor>& ts) {
+            for (auto& t : ts)
+                if (t.name == "blk.1.ffn_gate_inp.weight") t.shape[1] = 5;   // not kNemTinyExperts[1]
+        });
+        check(lw.empty(), "Nemotron 3.5: the router's expert count is the tensor's, not the table's (wildcard dim)"
+                              + (lw.empty() ? std::string() : ": " + lw));
+        const std::string es = nem_layout_error(d.path, kNemTiny, kNemTinyExperts, [](std::vector<Tensor>& ts) {
+            for (auto& t : ts)
+                if (t.name == "blk.0.ssm_conv1d.weight") t.shape[1] += 1;
+        });
+        check(es.find("blk.0.ssm_conv1d.weight") != std::string::npos && es.find("wants") != std::string::npos,
+              "Nemotron 3.5: a wrong shape is refused, naming the tensor and both shapes");
+        const std::string em = nem_layout_error(d.path, kNemTiny, kNemTinyExperts, [](std::vector<Tensor>& ts) {
+            for (auto it = ts.begin(); it != ts.end(); ++it)
+                if (it->name == "blk.4.ffn_up_shexp.weight") { ts.erase(it); break; }
+        });
+        check(em == "missing blk.4.ffn_up_shexp.weight", "Nemotron 3.5: a missing shared-expert tensor is refused");
+        const std::string eu = nem_layout_error(d.path, kNemTiny, kNemTinyExperts, [](std::vector<Tensor>& ts) {
+            ts.push_back({"blk.0.hc_attn_norm.weight", {64}, F32, 99});
+        });
+        check(eu.find("blk.0.hc_attn_norm.weight") != std::string::npos && eu.find("not in the") != std::string::npos,
+              "Nemotron 3.5: a tensor the table does not name is refused");
+
+        // a scalar (pre-3.5) expert_used_count is not the recipe this build reads
+        std::vector<Kv> scalar = nem_metadata(kNemTiny);
+        for (auto& e : scalar)
+            if (e.key == "nemotron_h_moe.expert_used_count") e = fixture::u32(e.key, 3);
+        const fs::path sp = d.path / "nem-scalar.gguf";
+        fixture::write(sp, scalar, {});
+        check(strata::check_architecture(strata::GgufFile(sp.string())).find("expert_used_count") != std::string::npos,
+              "Nemotron 3.5: a scalar expert_used_count (pre-3.5 format) is refused, naming the key");
     }
     {
         // the layout tables
