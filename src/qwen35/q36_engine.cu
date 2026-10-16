@@ -25,6 +25,8 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/nemotron_attn.hpp"
+#include "strata/kernels/nemotron_mamba.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_mmq.hpp"
@@ -254,6 +256,19 @@ __global__ void k_gdn_ab(const float* Wa, const float* Wb, const float* x, const
 __global__ void k_add(float* x, const float* y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] += y[i];
+}
+// ---- Nemotron 3.5 (nemotron_h_moe): the mamba-2 block's projections and the latent MoE (the elementwise parts)
+__global__ void k_mul_scalar(float* y, const float* s, int n) {   // y *= s[0] (the NVFP4 per-tensor scale)
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] *= s[0];
+}
+__global__ void k_relu_sqr(float* y, int n) {   // LLM_FFN_RELU_SQR
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { const float v = y[i]; y[i] = v > 0.0f ? v * v : 0.0f; }
+}
+__global__ void k_axpy(float* y, const float* x, float a, int n) {   // y += a * x (the expert weights)
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += a * x[i];
 }
 
 /// The GDN layer's alpha/beta and the conv in one launch (T = 1): k_gdn_ab's rows with four warps a block (the
@@ -913,6 +928,7 @@ struct Layer {
     const float *nem_a = nullptr, *nem_d = nullptr, *nem_norm = nullptr;
     // latent MoE: the router on the pre-latent input, squared-ReLU experts, sigmoid gating with exp_probs_b
     int nem_n_expert = 0;
+    int nem_used = 0;   // this block's experts per token (the per-layer recipe)
     int64_t nem_ff = 0;
     const float* exp_probs_b = nullptr;
     Mat latent_down, latent_up, nem_up_shexp, nem_down_shexp;
@@ -940,6 +956,8 @@ struct Model {
     Mat eh_proj;
     const float *mtp_enorm = nullptr, *mtp_hnorm = nullptr, *mtp_shnorm = nullptr;
     int64_t top_k = 8;
+    bool nem_weights_norm = true;    // Nemotron 3.5's MoE: renormalise the top-k weights...
+    float nem_weights_scale = 1.0f;  // ...and the post-norm scale (Bolt: 5.0)
     float eps = 1e-6f, rope_base = 1e7f;
     int n_rot = 64;
     std::vector<Layer> layers;
@@ -1028,6 +1046,10 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     if (const strata::MetaValue* v = gm.meta().get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
+    if (nem) {
+        if (const strata::MetaValue* v = gm.meta().get(p + "expert_weights_scale")) m.nem_weights_scale = (float) v->num();
+        if (const strata::MetaValue* v = gm.meta().get(p + "expert_weights_norm")) m.nem_weights_norm = v->num() != 0.0;
+    }
     uint64_t bytes = 0;
     auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
         const strata::TensorInfo* t = gm.find(name, &s);
@@ -1153,6 +1175,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
                 size_t sr = 0;
                 const strata::TensorInfo* tr = find(L(l, "ffn_gate_inp.weight"), sr);
                 n.nem_n_expert = (int) tr->shape[1];
+                n.nem_used = g.nem_used[(size_t) l];
                 n.router = f32(L(l, "ffn_gate_inp.weight"));
                 n.exp_probs_b = f32(L(l, "exp_probs_b.bias"));
                 n.latent_down = mat_any(L(l, "ffn_latent_down.weight"));
@@ -1348,6 +1371,15 @@ struct Engine {
     int32_t* ami;
     int n_chunk = 0, att_rows = 0;   // attention partials: att_rows query rows x n_chunk chunks
     std::vector<float*> conv, S, kc, vc;   // per layer; the MTP block's K / V at index n_layers
+    // Nemotron 3.5 (m->nemotron): the block driver's buffers, the per-attention-layer K / V, the routed experts'
+    // staged weights, and the gating's host staging.  x, h, eparts, logits are shared with the qwen path.
+    float *nem_proj = nullptr, *nem_xbc = nullptr, *nem_ym = nullptr, *nem_out = nullptr, *nem_att = nullptr;
+    float *nem_q = nullptr, *nem_k = nullptr, *nem_v = nullptr;
+    float *nem_lat = nullptr, *nem_hff = nullptr, *nem_dout = nullptr, *nem_expsum = nullptr;
+    float *nem_shexp = nullptr, *nem_shout = nullptr, *nem_logits = nullptr;
+    uint8_t *nem_up_stage = nullptr, *nem_down_stage = nullptr;   // the selected experts' weights (device, packed)
+    size_t nem_up_stage_bytes = 0, nem_down_stage_bytes = 0;
+    std::vector<float*> nem_kc, nem_vc;   // [attention layer][ctx][HKV * HD]
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
@@ -1625,6 +1657,52 @@ struct Engine {
             }
         }
         CK(cudaDeviceSynchronize());   // every legacy-stream cudaMemset of the buffers above is done
+        if (m->nemotron) {
+            // Nemotron 3.5: the mamba-2 / attention / latent-MoE driver's buffers, the per-attention K / V and the
+            // routed experts' staging (one slot per top-k entry, the caller's chosen experts' weights copied in).
+            const int64_t DI = g.ssm_value_dim, DS = g.ssm_state_size, NG = g.ssm_k_heads, DTR = g.ssm_dt_rank;
+            const int64_t ch = DI + 2 * NG * DS, LAT = g.moe_latent;
+            int64_t max_ff = 1, max_ne = 1;
+            int up_ty = -1, down_ty = -1;
+            for (const Layer& L : m->layers)
+                if (L.nem == strata::core::ModelGeometry::kNemMoe) {
+                    max_ff = std::max(max_ff, L.nem_ff);
+                    max_ne = std::max(max_ne, (int64_t) L.nem_n_expert);
+                    up_ty = L.nem_up_type;
+                    down_ty = L.nem_down_type;
+                }
+            nem_up_stage_bytes = (size_t) max_ff * (size_t) K::iq_row_bytes(up_ty, LAT);
+            nem_down_stage_bytes = (size_t) LAT * (size_t) K::iq_row_bytes(down_ty, max_ff);
+            nem_proj = dalloc((size_t) (2 * DI + 2 * NG * DS + DTR));
+            nem_xbc = dalloc((size_t) ch);
+            nem_ym = dalloc((size_t) DI);
+            nem_out = dalloc((size_t) N);
+            nem_att = dalloc((size_t) g.n_head * g.head_dim);
+            nem_q = dalloc((size_t) g.n_head * g.head_dim);
+            nem_k = dalloc((size_t) g.n_head_kv * g.head_dim);
+            nem_v = dalloc((size_t) g.n_head_kv * g.head_dim);
+            nem_lat = dalloc((size_t) LAT);
+            nem_hff = dalloc((size_t) max_ff);
+            nem_dout = dalloc((size_t) LAT);
+            nem_expsum = dalloc((size_t) LAT);
+            nem_shexp = dalloc((size_t) g.n_ff_shexp);
+            nem_shout = dalloc((size_t) N);
+            nem_logits = dalloc((size_t) max_ne);
+            CK(cudaMalloc(&nem_up_stage, nem_up_stage_bytes * (size_t) m->top_k));
+            CK(cudaMalloc(&nem_down_stage, nem_down_stage_bytes * (size_t) m->top_k));
+            nem_kc.assign(m->layers.size(), nullptr);
+            nem_vc.assign(m->layers.size(), nullptr);
+            for (size_t l = 0; l < m->layers.size(); ++l)
+                if (m->layers[l].attn) {
+                    nem_kc[l] = dalloc((size_t) g.n_head_kv * (size_t) ctx * g.head_dim);
+                    nem_vc[l] = dalloc((size_t) g.n_head_kv * (size_t) ctx * g.head_dim);
+                }
+            std::fprintf(stderr, "strata-q36: Nemotron: %lld channels, %lld d_in_proj, latent %lld, max FF %lld,"
+                         " expert staging %.1f + %.1f MiB\n", (long long) ch, (long long) (2 * DI + 2 * NG * DS + DTR),
+                         (long long) LAT, (long long) max_ff,
+                         (double) nem_up_stage_bytes * m->top_k / (1 << 20),
+                         (double) nem_down_stage_bytes * m->top_k / (1 << 20));
+        }
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
         std::fprintf(stderr, "strata-q36: context %d cells, prompt chunk %d%s, %.2f GiB of VRAM free\n", ctx, tmax,
@@ -2093,10 +2171,130 @@ struct Engine {
         tick(13, false);
     }
 
+    // ---- Nemotron 3.5 (nemotron_h_moe): mamba-2 / attention (NoPE) / latent MoE, one token at a time.  The routed
+    // experts are gathered per layer from the mapped file into device staging (a 22 GB model on a 19 GiB card).
+    /// y [n_out] = iq(W) x [n_in]: x's q8_1 image, then iq_mmvq (NVFP4 and the iq formats the native MMVQ rejects).
+    void nem_mm_iq(const Mat& w, const float* xin, float* out, int n_in, int n_out) {
+        quant(xin, n_in, 1, q8);
+        K::iq_mmvq(w.type, w.d, q8, out, n_in, n_out, 1, st);
+    }
+    void nem_layer_mamba(const Layer& L, size_t l, float* xres, const float* h) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd;
+        strata::kernels::NemMambaShape sh;
+        sh.d_inner = g.ssm_value_dim; sh.d_state = g.ssm_state_size; sh.n_head = g.ssm_dt_rank;
+        sh.n_group = g.ssm_k_heads; sh.d_conv = g.ssm_d_conv;
+        const int DIP = (int) strata::kernels::nem_d_in_proj(sh);
+        const int DI = (int) g.ssm_value_dim;
+        nem_mm_iq(L.nem_in, h, nem_proj, N, DIP);
+        if (L.nem_in_scale) k_mul_scalar<<<grid1(DIP), kThreads, 0, st>>>(nem_proj, L.nem_in_scale, DIP);
+        strata::kernels::nem_mamba2_block(sh, nem_proj, L.nem_conv, L.nem_conv_b, L.nem_dt_b, L.nem_a, L.nem_d,
+                                          L.nem_norm, nem_xbc, conv[l], S[l], nem_ym, 1, (float) g.rms_eps, st);
+        nem_mm_iq(L.nem_out, nem_ym, nem_out, DI, N);
+        if (L.nem_out_scale) k_mul_scalar<<<grid1(N), kThreads, 0, st>>>(nem_out, L.nem_out_scale, N);
+        k_add<<<grid1(N), kThreads, 0, st>>>(xres, nem_out, N);
+    }
+    void nem_layer_attn(const Layer& L, size_t l, float* xres, const float* h, int64_t pos) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd, H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        const int qn = H * HD, kn = HKV * HD;
+        quant(h, N, 1, q8);
+        mmq(L.wq, q8, nem_q, 1);
+        mmq(L.wk, q8, nem_k, 1);
+        mmq(L.wv, q8, nem_v, 1);
+        K::nem_kv_write(nem_k, nem_v, nem_kc[l], nem_vc[l], (int) pos, HKV, HD, st);
+        const float scale = 1.0f / std::sqrt((float) HD);
+        K::nem_attn_one(nem_q, nem_kc[l], nem_vc[l], (int) pos, H, HKV, HD, scale, nem_att, st);
+        quant(nem_att, qn, 1, q8);
+        mmq(L.wo, q8, nem_out, 1);
+        k_add<<<grid1(N), kThreads, 0, st>>>(xres, nem_out, N);
+    }
+    void nem_layer_moe(const Layer& L, float* xres, const float* h) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd, LAT = (int) g.moe_latent, Kp = L.nem_used, ne = L.nem_n_expert;
+        const int ff = (int) L.nem_ff, FS = (int) g.n_ff_shexp;
+        // the router on the pre-latent input; the gating on the host (probs = sigmoid; selection = probs + exp_probs_b;
+        // top-Kp by selection; weights = the unbiased probs[selected]; /= sum (clamped); *= scale)
+        f32mm(L.router, h, nem_logits, N, ne, 1);
+        std::vector<float> lg((size_t) ne), pb((size_t) ne);
+        // the router runs on the non-blocking stream: the host reads must be stream-ordered (a null-stream cudaMemcpy
+        // would read the previous layer's logits)
+        CK(cudaMemcpyAsync(lg.data(), nem_logits, (size_t) ne * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(pb.data(), L.exp_probs_b, (size_t) ne * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        std::vector<float> probs((size_t) ne), sel((size_t) ne);
+        for (int e = 0; e < ne; ++e) { probs[e] = 1.0f / (1.0f + expf(-lg[e])); sel[e] = probs[e] + pb[e]; }
+        std::vector<int> ids((size_t) Kp);
+        std::vector<float> wts((size_t) Kp);
+        for (int k = 0; k < Kp; ++k) {
+            int best = -1; float bv = -1e30f;
+            for (int e = 0; e < ne; ++e) {
+                bool used = false;
+                for (int j = 0; j < k; ++j) if (ids[(size_t) j] == e) { used = true; break; }
+                if (!used && sel[e] > bv) { bv = sel[e]; best = e; }
+            }
+            ids[(size_t) k] = best; wts[(size_t) k] = probs[(size_t) best];
+        }
+        if (m->nem_weights_norm) {
+            float sum = 0.0f;
+            for (int k = 0; k < Kp; ++k) sum += wts[(size_t) k];
+            if (sum < 6.103515625e-5f) sum = 6.103515625e-5f;
+            for (int k = 0; k < Kp; ++k) wts[(size_t) k] /= sum;
+        }
+        if (m->nem_weights_scale != 0.0f && m->nem_weights_scale != 1.0f)
+            for (int k = 0; k < Kp; ++k) wts[(size_t) k] *= m->nem_weights_scale;
+        // the experts on the latent: up -> relu^2 -> down -> * weight, summed
+        quant(h, N, 1, q8);
+        mmq(L.latent_down, q8, nem_lat, 1);
+        quant(nem_lat, LAT, 1, xq);   // the experts' shared input (q8 is reused for the up outputs)
+        for (int k = 0; k < Kp; ++k) {
+            const int e = ids[(size_t) k];
+            CK(cudaMemcpyAsync(nem_up_stage + (size_t) k * L.nem_src_usz, L.nem_src_u + (size_t) e * L.nem_src_usz,
+                               L.nem_src_usz, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(nem_down_stage + (size_t) k * L.nem_src_dsz, L.nem_src_d + (size_t) e * L.nem_src_dsz,
+                               L.nem_src_dsz, cudaMemcpyHostToDevice, st));
+        }
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemsetAsync(nem_expsum, 0, (size_t) LAT * 4, st));
+        for (int k = 0; k < Kp; ++k) {
+            K::iq_mmvq(L.nem_up_type, nem_up_stage + (size_t) k * L.nem_src_usz, xq, nem_hff, LAT, ff, 1, st);
+            k_relu_sqr<<<grid1(ff), kThreads, 0, st>>>(nem_hff, ff);
+            quant(nem_hff, ff, 1, q8);
+            K::iq_mmvq(L.nem_down_type, nem_down_stage + (size_t) k * L.nem_src_dsz, q8, nem_dout, ff, LAT, 1, st);
+            k_axpy<<<grid1(LAT), kThreads, 0, st>>>(nem_expsum, nem_dout, wts[(size_t) k], LAT);
+        }
+        quant(nem_expsum, LAT, 1, q8);
+        mmq(L.latent_up, q8, nem_out, 1);
+        // the shared expert (relu^2, on the pre-latent input), added to the routed output, then the residual.
+        // up/down_shexp are IQ2_XXS (the native MMVQ does not decode them): the iq path.
+        nem_mm_iq(L.nem_up_shexp, h, nem_shexp, N, FS);
+        k_relu_sqr<<<grid1(FS), kThreads, 0, st>>>(nem_shexp, FS);
+        nem_mm_iq(L.nem_down_shexp, nem_shexp, nem_shout, FS, N);
+        k_add<<<grid1(N), kThreads, 0, st>>>(nem_out, nem_shout, N);
+        k_add<<<grid1(N), kThreads, 0, st>>>(xres, nem_out, N);
+    }
+    void forward_nem(int T, int64_t p0, int heads) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd;
+        for (int r = 0; r < T; ++r) {
+            K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok + r, 1, N, x, st);
+            for (size_t l = 0; l < m->layers.size(); ++l) {
+                const Layer& L = m->layers[l];
+                k_rms<<<1, kThreads, 0, st>>>(x, L.attn_norm, h, N, m->eps);
+                if (L.nem == strata::core::ModelGeometry::kNemMamba) nem_layer_mamba(L, l, x, h);
+                else if (L.nem == strata::core::ModelGeometry::kNemAttn) nem_layer_attn(L, l, x, h, p0 + r);
+                else nem_layer_moe(L, x, h);
+            }
+            k_rms<<<1, kThreads, 0, st>>>(x, m->out_norm, hmain + (size_t) r * N, N, m->eps);
+        }
+        if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
+    }
+
     /// The main model over T rows (device `tok`, positions p0 .. p0 + T - 1, also at *pos0): hmain gets every row's
     /// final normed hidden; `heads` rows from the end get logits (rows [T - heads, T): logits row r - (T - heads)) and
     /// their greedy picks (`pick`).  `verify`: a verify window (the GDN state left for commit()).
     void forward(int T, int64_t p0, int heads, bool graph_mode, bool verify) {
+        if (m->nemotron) { forward_nem(T, p0, heads); return; }
         const auto& g = m->g;
         const int N = (int) g.n_embd;
         if (main_hybrid && T > hybrid_t && use_mmq) {
@@ -3118,13 +3316,12 @@ int strata::qwen35::run(int argc, char** argv) {
         return 1;
     }
     if (m.nemotron) {
-        // The weights load (and check_gguf_layout has validated every tensor), but the compute path is not in this
-        // driver yet: the mamba-2 block (`ssm_scan`), the head_dim-128 attention without a query gate, and the latent
-        // MoE (experts on moe_latent, squared-ReLU, sigmoid gating + exp_probs_b + weights_norm + scale 5) are the
-        // next steps (NEXT-SESSION-NEMOTRON.md 2-3).  Refuse here, before the expert placement, rather than mis-run.
-        std::fprintf(stderr, "strata-q36: Nemotron 3.5 (nemotron_h_moe): the weights load, but this build has no compute "
-                             "path for the family yet (the mamba-2 block and the latent MoE are the next steps)\n");
-        return 1;
+        // Nemotron 3.5: one token at a time (the routed experts are gathered per layer from the mapped file, so the
+        // 22 GB model runs on a 19 GiB card); no decode graphs and no MTP for now.
+        graph = false;
+        std::fprintf(stderr, "strata-q36: Nemotron: top_k %lld, weights_scale %g, weights_norm %d, eps %g,"
+                     " %lld layers\n", (long long) m.top_k, m.nem_weights_scale, (int) m.nem_weights_norm,
+                     m.g.rms_eps, (long long) m.g.n_layers);
     }
     Engine E;
     E.use_graph = graph;
@@ -3148,7 +3345,7 @@ int strata::qwen35::run(int argc, char** argv) {
                          fr / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0);
     }
     E.init(m, ctx, chunk);
-    if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots, err)) {
+    if (!m.nemotron && !place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots, err)) {
         std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
         return 1;
     }
@@ -3164,7 +3361,7 @@ int strata::qwen35::run(int argc, char** argv) {
     } report{E};
     E.reset();
     E.mtp_d = (m.has_mtp || m.sc_loaded) ? mtp_d : 0;
-    if (warm) E.warmup();
+    if (warm && !m.nemotron) E.warmup();
     if (serve_mode) return serve(E);
     if (bench_pp > 0 || bench_tg > 0) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time

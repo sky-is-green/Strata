@@ -9,8 +9,12 @@
 // the same run against a numpy reference.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
+#include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/nemotron_attn.hpp"
 #include "strata/kernels/nemotron_mamba.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -225,6 +229,158 @@ int main(int argc, char** argv) {
         }
         cudaFree(d_proj); cudaFree(d_cw); cudaFree(d_cb); cudaFree(d_dtb); cudaFree(d_A); cudaFree(d_D);
         cudaFree(d_norm); cudaFree(d_cs); cudaFree(d_ss); cudaFree(d_xbc); cudaFree(d_y);
+    }
+    // ---- the attention (NoPE) against a host reference: synthetic q / k / v cache
+    {
+        const int H = 32, HKV = 2, HD = 128, ctx = 32, pos = 17;
+        std::mt19937 r3(9);
+        std::normal_distribution<float> nd3(0.0f, 1.0f);
+        std::vector<float> q((size_t) H * HD), kc((size_t) ctx * HKV * HD), vc((size_t) ctx * HKV * HD), got((size_t) H * HD);
+        for (float& v : q) v = nd3(r3);
+        for (float& v : kc) v = nd3(r3);
+        for (float& v : vc) v = nd3(r3);
+        cudaStream_t stx = nullptr;
+        ck(cudaStreamCreate(&stx), "stx");
+        float* dq = dev(q);
+        float* dkc = dev(kc);
+        float* dvc = dev(vc);
+        float* dout = nullptr;
+        ck(cudaMalloc(&dout, (size_t) H * HD * 4), "dout");
+        strata::kernels::nem_attn_one(dq, dkc, dvc, pos, H, HKV, HD, 1.0f / std::sqrt((float) HD), dout, stx);
+        ck(cudaDeviceSynchronize(), "sync");
+        ck(cudaMemcpy(got.data(), dout, (size_t) H * HD * 4, cudaMemcpyDeviceToHost), "got");
+        double maxd = 0.0;
+        for (int hh = 0; hh < H; ++hh) {
+            const int kh = hh / (H / HKV);
+            std::vector<double> s((size_t) pos + 1);
+            double mx = -1e30;
+            for (int t = 0; t <= pos; ++t) {
+                double d = 0.0;
+                for (int i = 0; i < HD; ++i) d += (double) q[(size_t) hh * HD + i] * kc[((size_t) t * HKV + kh) * HD + i];
+                s[(size_t) t] = d / std::sqrt((double) HD);
+                mx = std::max(mx, s[(size_t) t]);
+            }
+            double sum = 0.0;
+            for (double& v : s) { v = std::exp(v - mx); sum += v; }
+            for (double& v : s) v /= sum;
+            for (int i = 0; i < HD; ++i) {
+                double acc = 0.0;
+                for (int t = 0; t <= pos; ++t) acc += s[(size_t) t] * vc[((size_t) t * HKV + kh) * HD + i];
+                maxd = std::max(maxd, std::abs(acc - got[(size_t) hh * HD + i]));
+            }
+        }
+        const bool ok = maxd < 1e-4;
+        std::printf("  attention (NoPE, pos %d): GPU vs host, max|diff| %.3e  %s\n", pos, maxd, ok ? "ok" : "FAIL");
+        if (!ok) ++failures;
+        cudaFree(dq); cudaFree(dkc); cudaFree(dvc); cudaFree(dout);
+    }
+    // ---- the NVFP4 matmul (iq_mmvq(40)): the mamba-2 ssm_in / ssm_out path, against a host f32 matmul of the
+    // dequantized weights with the SAME q8_1 activation image (so the only difference left is the kernel's decode).
+    {
+        size_t st = 0;
+        const strata::TensorInfo* t = gm.find("blk.0.ssm_in.weight", &st);
+        const int n_in = (int) t->shape[0], rows = 64;
+        const size_t n = (size_t) rows * n_in;
+        std::vector<float> wf(n), xh(n_in);
+        cudaStream_t stx = nullptr;
+        ck(cudaStreamCreate(&stx), "stx");
+        std::mt19937 r2(3);
+        std::normal_distribution<float> nd2(0.0f, 1.0f);
+        for (float& v : xh) v = nd2(r2);
+        float* dw = nullptr;
+        ck(cudaMalloc(&dw, n * 4), "dw");
+        const size_t rb = strata::kernels::iq_row_bytes((int) t->type, n_in);
+        uint8_t* dwraw = nullptr;
+        ck(cudaMalloc(&dwraw, rb * rows), "dwraw");
+        ck(cudaMemcpy(dwraw, gm.shard(st).tensor_data(*t), rb * rows, cudaMemcpyHostToDevice), "dwraw cpy");
+        strata::kernels::iq_dequant_f32((int) t->type, dwraw, (int64_t) n, dw, stx);
+        ck(cudaMemcpy(wf.data(), dw, n * 4, cudaMemcpyDeviceToHost), "wf");
+        float* dx = dev(xh);
+        void* dq = nullptr;
+        ck(cudaMalloc(&dq, strata::kernels::native_q8_1_bytes(n_in, 1)), "dq");
+        strata::kernels::native_quantize_q8_1(dx, dq, n_in, 1, stx);
+        std::vector<uint8_t> qb(strata::kernels::native_q8_1_bytes(n_in, 1));
+        ck(cudaMemcpy(qb.data(), dq, qb.size(), cudaMemcpyDeviceToHost), "qb");
+        std::vector<float> xd(n_in);
+        for (size_t b = 0; b < xd.size() / 32; ++b) {   // q8_1: fp16 d, fp16 s, 32 int8
+            const uint16_t du = (uint16_t) (qb[b * 36] | (qb[b * 36 + 1] << 8));
+            __half hd;
+            std::memcpy(&hd, &du, 2);
+            const float d = __half2float(hd);
+            for (int j = 0; j < 32; ++j) xd[b * 32 + j] = d * (float) (int8_t) qb[b * 36 + 4 + j];
+        }
+        float* dy = nullptr;
+        ck(cudaMalloc(&dy, rows * 4), "dy");
+        strata::kernels::iq_mmvq((int) t->type, dwraw, dq, dy, n_in, rows, 1, stx);
+        ck(cudaDeviceSynchronize(), "sync");
+        std::vector<float> got(rows);
+        ck(cudaMemcpy(got.data(), dy, rows * 4, cudaMemcpyDeviceToHost), "got");
+        double maxd = 0.0, maxr = 0.0;
+        for (int o = 0; o < rows; ++o) {
+            double acc = 0.0;
+            for (int i = 0; i < n_in; ++i) acc += (double) wf[(size_t) o * n_in + i] * xd[i];
+            maxd = std::max(maxd, std::abs(acc - got[o]));
+            maxr = std::max(maxr, std::abs(acc));
+        }
+        const bool ok = maxd < 2e-3 * maxr;
+        std::printf("  NVFP4 mm (ssm_in, first %d rows): iq_mmvq(40) vs host, max|diff| %.3e (rel %.3e)  %s\n", rows, maxd,
+                    maxd / maxr, ok ? "ok" : "FAIL");
+        if (!ok) ++failures;
+        cudaFree(dw); cudaFree(dwraw); cudaFree(dx); cudaFree(dq); cudaFree(dy);
+    }
+    // ---- the IQ2_XXS expert matmul (iq_mmvq(16)): blk.1's ffn_up_exps, against a host f32 matmul of the dequantized
+    // weights with the same q8_1 image.
+    {
+        size_t st = 0;
+        const strata::TensorInfo* t = gm.find("blk.1.ffn_up_exps.weight", &st);
+        const int n_in = (int) t->shape[0], rows = 256;   // latent -> ff
+        const size_t n = (size_t) rows * n_in;
+        std::vector<float> wf(n), xh(n_in);
+        cudaStream_t stx = nullptr;
+        ck(cudaStreamCreate(&stx), "stx");
+        std::mt19937 r2(11);
+        std::normal_distribution<float> nd2(0.0f, 1.0f);
+        for (float& v : xh) v = nd2(r2);
+        float* dw = nullptr;
+        ck(cudaMalloc(&dw, n * 4), "dw");
+        const size_t rb = strata::kernels::iq_row_bytes((int) t->type, n_in);
+        uint8_t* dwraw = nullptr;
+        ck(cudaMalloc(&dwraw, rb * rows), "dwraw");
+        ck(cudaMemcpy(dwraw, gm.shard(st).tensor_data(*t), rb * rows, cudaMemcpyHostToDevice), "dwraw cpy");
+        strata::kernels::iq_dequant_f32((int) t->type, dwraw, (int64_t) n, dw, stx);
+        ck(cudaMemcpy(wf.data(), dw, n * 4, cudaMemcpyDeviceToHost), "wf");
+        float* dx = dev(xh);
+        void* dq = nullptr;
+        ck(cudaMalloc(&dq, strata::kernels::native_q8_1_bytes(n_in, 1)), "dq");
+        strata::kernels::native_quantize_q8_1(dx, dq, n_in, 1, stx);
+        std::vector<uint8_t> qb(strata::kernels::native_q8_1_bytes(n_in, 1));
+        ck(cudaMemcpy(qb.data(), dq, qb.size(), cudaMemcpyDeviceToHost), "qb");
+        std::vector<float> xd(n_in);
+        for (size_t b = 0; b < xd.size() / 32; ++b) {
+            const uint16_t du = (uint16_t) (qb[b * 36] | (qb[b * 36 + 1] << 8));
+            __half hd;
+            std::memcpy(&hd, &du, 2);
+            const float d = __half2float(hd);
+            for (int j = 0; j < 32; ++j) xd[b * 32 + j] = d * (float) (int8_t) qb[b * 36 + 4 + j];
+        }
+        float* dy = nullptr;
+        ck(cudaMalloc(&dy, rows * 4), "dy");
+        strata::kernels::iq_mmvq((int) t->type, dwraw, dq, dy, n_in, rows, 1, stx);
+        ck(cudaDeviceSynchronize(), "sync");
+        std::vector<float> got(rows);
+        ck(cudaMemcpy(got.data(), dy, rows * 4, cudaMemcpyDeviceToHost), "got");
+        double maxd = 0.0, maxr = 0.0;
+        for (int o = 0; o < rows; ++o) {
+            double acc = 0.0;
+            for (int i = 0; i < n_in; ++i) acc += (double) wf[(size_t) o * n_in + i] * xd[i];
+            maxd = std::max(maxd, std::abs(acc - got[o]));
+            maxr = std::max(maxr, std::abs(acc));
+        }
+        const bool ok = maxd < 2e-3 * maxr;
+        std::printf("  IQ2_XXS mm (blk.1 up_exps, %d rows): iq_mmvq(16) vs host, max|diff| %.3e (rel %.3e)  %s\n", rows,
+                    maxd, maxd / maxr, ok ? "ok" : "FAIL");
+        if (!ok) ++failures;
+        cudaFree(dw); cudaFree(dwraw); cudaFree(dx); cudaFree(dq); cudaFree(dy);
     }
     std::printf(failures ? "FAILED (%d)\n" : "ALL PASSED\n", failures);
     return failures ? 1 : 0;
