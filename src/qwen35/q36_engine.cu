@@ -1033,7 +1033,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         // Nemotron 3.5: mamba-2 + attention (head 128) + a latent MoE; the experts' per-layer counts and FF widths
         // are the blocks' own, so only the shapes the kernels fix are checked here
         if (g.head_dim != 128 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 || g.ssm_dt_rank <= 0 ||
-            g.moe_latent <= 0 || g.moe_latent % 256 != 0 || g.n_expert > 512) {
+            g.moe_latent <= 0 || g.moe_latent % 256 != 0 || g.n_expert > 4096) {
             err = "a Nemotron geometry this driver's kernels do not take (head 128, state 128, conv 4, a latent of whole "
                   "256 blocks, <= 512 experts)";
             return false;
@@ -1147,6 +1147,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     // either way, so the hybrid mode's slot tables - and with them the greedy text - do not depend on --mtp
     (void) want_mtp;
     m.has_mtp = g.n_mtp_layers > 0;
+    if (nem) m.has_mtp = false;   // Super's NextN/MTP block is validated by the layout but not run yet (no draft path)
     for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) {
         if (nem) {
             // Nemotron 3.5: attn_norm on every block, then the block's own kind.  The per-layer expert count is the

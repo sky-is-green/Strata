@@ -130,6 +130,7 @@ std::vector<Kv> nem_metadata(const NemRecipe& r, const char* arch = "nemotron_h_
                           fixture::u32(p + "expert_count", r.experts),
                           fixture::u32s(p + "expert_used_count", r.used),
                           fixture::u32s(p + "expert_feed_forward_length", r.ff),
+                          fixture::u32s(p + "feed_forward_length", r.ff),   // the dense FF: 0 off a MoE block
                           fixture::u32(p + "expert_shared_feed_forward_length", r.ff_sh),
                           fixture::u32(p + "ssm.conv_kernel", r.conv),
                           fixture::u32(p + "ssm.state_size", r.state),
@@ -378,14 +379,23 @@ int main(int argc, char** argv) {
         check(eu.find("blk.0.hc_attn_norm.weight") != std::string::npos && eu.find("not in the") != std::string::npos,
               "Nemotron 3.5: a tensor the table does not name is refused");
 
-        // a scalar (pre-3.5) expert_used_count is not the recipe this build reads
+        // Super's uniform form (scalars) is accepted; the dense feed_forward_length discriminator is required
         std::vector<Kv> scalar = nem_metadata(kNemTiny);
-        for (auto& e : scalar)
+        for (auto& e : scalar) {
             if (e.key == "nemotron_h_moe.expert_used_count") e = fixture::u32(e.key, 3);
+            if (e.key == "nemotron_h_moe.expert_feed_forward_length") e = fixture::u32(e.key, 64);
+        }
         const fs::path sp = d.path / "nem-scalar.gguf";
         fixture::write(sp, scalar, {});
-        check(strata::check_architecture(strata::GgufFile(sp.string())).find("expert_used_count") != std::string::npos,
-              "Nemotron 3.5: a scalar expert_used_count (pre-3.5 format) is refused, naming the key");
+        check(strata::check_architecture(strata::GgufFile(sp.string())).empty(),
+              "Nemotron 3.5: the uniform scalar recipe (Super) is accepted");
+        std::vector<Kv> nod = nem_metadata(kNemTiny);
+        for (auto it = nod.begin(); it != nod.end(); ++it)
+            if (it->key == "nemotron_h_moe.feed_forward_length") { nod.erase(it); break; }
+        const fs::path nd = d.path / "nem-nodense.gguf";
+        fixture::write(nd, nod, {});
+        check(strata::check_architecture(strata::GgufFile(nd.string())).find("feed_forward_length") != std::string::npos,
+              "Nemotron 3.5: a missing dense feed_forward_length is refused, naming the key");
     }
     {
         // the layout tables

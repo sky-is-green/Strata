@@ -69,6 +69,7 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     } else if (family == strata::ModelFamily::NemotronHMoe) {
         num("ssm.time_step_rank", g.ssm_dt_rank);
         num("moe_latent_size", g.moe_latent);
+        num("nextn_predict_layers", g.n_mtp_layers);   // Super ships a NextN/MTP block (Bolt does not)
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
         g.qsa_interval = 0;                 // no fixed GDN/attention pattern: nem_kind below is the truth
@@ -90,26 +91,41 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         return false;
     };
     if (family == strata::ModelFamily::NemotronHMoe) {
-        // The per-layer recipe: a block is mamba-2 when its head_count_kv and its FF are both 0, attention
-        // when only the FF is 0, MoE when it has an FF; each MoE block carries its own top-k and FF width.
+        // The per-layer recipe.  The block kind is the DENSE `feed_forward_length` (a mamba-2 or attention block
+        // has 0) together with `attention.head_count_kv` (0 = mamba-2 or MoE, non-zero = attention).  Bolt's
+        // "puzzle" carries the MoE top-k and FF width as per-layer arrays; Super's uniform recipe (120B-A12B) as
+        // scalars.  The NextN/MTP blocks (Super) are classified with the trunk; their top-k/FF come from the same
+        // key (a single entry).  The expert count itself is the router tensor's own shape - never these arrays.
         const strata::MetaValue* kv = meta.get(p + "attention.head_count_kv");
-        const strata::MetaValue* ff = meta.get(p + "expert_feed_forward_length");
+        const strata::MetaValue* dff = meta.get(p + "feed_forward_length");
+        const strata::MetaValue* eff = meta.get(p + "expert_feed_forward_length");
         const strata::MetaValue* used = meta.get(p + "expert_used_count");
-        if (kv == nullptr || ff == nullptr || used == nullptr) return bad("a per-layer key is missing");
+        if (kv == nullptr || dff == nullptr || eff == nullptr || used == nullptr) return bad("a per-layer key is missing");
+        if (kv->type != strata::MetaType::ARRAY || kv->count != block_count)
+            return bad("attention.head_count_kv must be an array of block_count entries");
+        if (dff->type != strata::MetaType::ARRAY || dff->count != block_count)
+            return bad("feed_forward_length must be an array of block_count entries");
+        auto at = [&](const strata::MetaValue* v, int64_t i) -> int64_t {   // a per-layer array or a uniform scalar
+            return v->type == strata::MetaType::ARRAY ? (int64_t) v->items[(size_t) i].num() : (int64_t) v->num();
+        };
+        const int64_t nall = block_count;   // the trunk plus any NextN/MTP blocks
         g.nem_kind.assign((size_t) g.n_layers, ModelGeometry::kNemMoe);
-        g.nem_used.assign((size_t) g.n_layers, 0);
-        g.nem_ff.assign((size_t) g.n_layers, 0);
+        g.nem_used.assign((size_t) nall, 0);
+        g.nem_ff.assign((size_t) nall, 0);
         int64_t kv_heads = 0, max_used = 0, max_ff = 0;
-        for (int64_t i = 0; i < g.n_layers; ++i) {
+        for (int64_t i = 0; i < nall; ++i) {
             const int64_t kvi = (int64_t) kv->items[(size_t) i].num();
-            const int64_t ffi = (int64_t) ff->items[(size_t) i].num();
-            const int64_t ui = (int64_t) used->items[(size_t) i].num();
-            if (kvi == 0 && ffi == 0) {
-                g.nem_kind[(size_t) i] = ModelGeometry::kNemMamba;
-            } else if (kvi != 0 && ffi == 0) {
-                g.nem_kind[(size_t) i] = ModelGeometry::kNemAttn;
-                if (kv_heads == 0) kv_heads = kvi;
-                else if (kv_heads != kvi) return bad("the attention layers disagree on attention.head_count_kv");
+            const int64_t dffi = (int64_t) dff->items[(size_t) i].num();
+            const int64_t ffi = at(eff, i);
+            const int64_t ui = at(used, i);
+            if (dffi == 0) {
+                if (kvi == 0) {
+                    if (i < g.n_layers) g.nem_kind[(size_t) i] = ModelGeometry::kNemMamba;
+                } else {
+                    if (i < g.n_layers) g.nem_kind[(size_t) i] = ModelGeometry::kNemAttn;
+                    if (kv_heads == 0) kv_heads = kvi;
+                    else if (kv_heads != kvi) return bad("the attention layers disagree on attention.head_count_kv");
+                }
             } else {
                 if (ui <= 0 || ui > 255 || ffi <= 0 || ffi > 65535)
                     return bad("an expert_used_count / expert_feed_forward_length entry is out of range");
@@ -251,6 +267,21 @@ inline std::vector<TensorWant> nemotron_layer_tensors(const ModelGeometry& g, in
         add("ffn_latent_down.weight", {N, LAT});
         add("ffn_latent_up.weight", {LAT, N});
         add("ffn_up_exps.weight", {LAT, FF, -1});  // [latent, ff, n_expert_layer]
+        add("ffn_down_exps.weight", {FF, LAT, -1});
+        add("ffn_up_shexp.weight", {N, FS});
+        add("ffn_down_shexp.weight", {FS, N});
+    } else if (kind == LayerKind::Mtp) {
+        // the NextN/MTP block (Super) folds an attention sub-layer and a latent-MoE sub-layer into one block
+        const int64_t FF = (size_t) layer < g.nem_ff.size() ? (int64_t) g.nem_ff[(size_t) layer] : g.n_ff;
+        add("attn_q.weight", {N, g.n_head * g.head_dim});
+        add("attn_k.weight", {N, g.n_head_kv * g.head_dim});
+        add("attn_v.weight", {N, g.n_head_kv * g.head_dim});
+        add("attn_output.weight", {g.n_head * g.head_dim, N});
+        add("ffn_gate_inp.weight", {N, -1});
+        add("exp_probs_b.bias", {-1});
+        add("ffn_latent_down.weight", {N, LAT});
+        add("ffn_latent_up.weight", {LAT, N});
+        add("ffn_up_exps.weight", {LAT, FF, -1});
         add("ffn_down_exps.weight", {FF, LAT, -1});
         add("ffn_up_shexp.weight", {N, FS});
         add("ffn_down_shexp.weight", {FS, N});

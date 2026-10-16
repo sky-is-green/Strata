@@ -843,17 +843,29 @@ inline std::string check_architecture_nemotron_h_moe(const GgufFile& g) {
         if (!v) return std::string("missing ") + k;
         if (!v->is_num()) return std::string(k) + " is not a number";
     }
-    static const char* const arrays[] = {
-        "nemotron_h_moe.attention.head_count_kv", "nemotron_h_moe.expert_used_count",
-        "nemotron_h_moe.expert_feed_forward_length",
-    };
     const uint64_t n = g.get("nemotron_h_moe.block_count")->u;
+    // The per-layer arrays.  `attention.head_count_kv` and the dense `feed_forward_length` (the block-kind
+    // discriminator: a mamba/attention block has dense FF 0) are always arrays of block_count entries.  Bolt's
+    // "puzzle" recipe carries `expert_used_count` / `expert_feed_forward_length` as arrays too; Super's uniform
+    // recipe (120B-A12B) carries them as scalars, so either form is accepted.
+    static const char* const arrays[] = {
+        "nemotron_h_moe.attention.head_count_kv", "nemotron_h_moe.feed_forward_length",
+    };
     for (const char* k : arrays) {
         const MetaValue* v = g.get(k);
         if (!v) return std::string("missing ") + k;
         if (v->type != MetaType::ARRAY || v->count != n)
-            return std::string(k) + ": an array of block_count entries is required (the per-layer recipe; a "
-                                  "scalar value is the pre-3.5 Nemotron-H format, which this build does not read)";
+            return std::string(k) + ": an array of block_count entries is required (the per-layer recipe)";
+    }
+    static const char* const either[] = {
+        "nemotron_h_moe.expert_used_count", "nemotron_h_moe.expert_feed_forward_length",
+    };
+    for (const char* k : either) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (!(v->type == MetaType::ARRAY && v->count == n) && !v->is_num())
+            return std::string(k) + ": an array of block_count entries or a scalar is required (the per-layer "
+                                  "recipe; Bolt uses arrays, Super the uniform scalar form)";
     }
     return {};
 }
