@@ -1377,9 +1377,19 @@ struct Engine {
     float *nem_q = nullptr, *nem_k = nullptr, *nem_v = nullptr;
     float *nem_lat = nullptr, *nem_hff = nullptr, *nem_dout = nullptr, *nem_expsum = nullptr;
     float *nem_shexp = nullptr, *nem_shout = nullptr, *nem_logits = nullptr;
-    uint8_t *nem_up_stage = nullptr, *nem_down_stage = nullptr;   // the selected experts' weights (device, packed)
-    size_t nem_up_stage_bytes = 0, nem_down_stage_bytes = 0;
     std::vector<float*> nem_kc, nem_vc;   // [attention layer][ctx][HKV * HD]
+    /// Per MoE layer, the resident experts: `slots` slots of one expert's [up | down] at `ebytes`, an id->slot map
+    /// (LRU), so a decode step only copies the experts it has not kept.  Correctness is unaffected (a slot is a
+    /// straight copy), it only removes the PCIe traffic.
+    struct NemCache {
+        int slots = 0;
+        size_t ebytes = 0;
+        uint8_t* pool = nullptr;
+        std::vector<int> id_to_slot, slot_id;
+        std::vector<long long> age;
+        long long tick = 0;
+    };
+    std::vector<NemCache> nem_cache;
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
@@ -1663,16 +1673,11 @@ struct Engine {
             const int64_t DI = g.ssm_value_dim, DS = g.ssm_state_size, NG = g.ssm_k_heads, DTR = g.ssm_dt_rank;
             const int64_t ch = DI + 2 * NG * DS, LAT = g.moe_latent;
             int64_t max_ff = 1, max_ne = 1;
-            int up_ty = -1, down_ty = -1;
             for (const Layer& L : m->layers)
                 if (L.nem == strata::core::ModelGeometry::kNemMoe) {
                     max_ff = std::max(max_ff, L.nem_ff);
                     max_ne = std::max(max_ne, (int64_t) L.nem_n_expert);
-                    up_ty = L.nem_up_type;
-                    down_ty = L.nem_down_type;
                 }
-            nem_up_stage_bytes = (size_t) max_ff * (size_t) K::iq_row_bytes(up_ty, LAT);
-            nem_down_stage_bytes = (size_t) LAT * (size_t) K::iq_row_bytes(down_ty, max_ff);
             nem_proj = dalloc((size_t) (2 * DI + 2 * NG * DS + DTR));
             nem_xbc = dalloc((size_t) ch);
             nem_ym = dalloc((size_t) DI);
@@ -1688,8 +1693,6 @@ struct Engine {
             nem_shexp = dalloc((size_t) g.n_ff_shexp);
             nem_shout = dalloc((size_t) N);
             nem_logits = dalloc((size_t) max_ne);
-            CK(cudaMalloc(&nem_up_stage, nem_up_stage_bytes * (size_t) m->top_k));
-            CK(cudaMalloc(&nem_down_stage, nem_down_stage_bytes * (size_t) m->top_k));
             nem_kc.assign(m->layers.size(), nullptr);
             nem_vc.assign(m->layers.size(), nullptr);
             for (size_t l = 0; l < m->layers.size(); ++l)
@@ -1697,11 +1700,51 @@ struct Engine {
                     nem_kc[l] = dalloc((size_t) g.n_head_kv * (size_t) ctx * g.head_dim);
                     nem_vc[l] = dalloc((size_t) g.n_head_kv * (size_t) ctx * g.head_dim);
                 }
-            std::fprintf(stderr, "strata-q36: Nemotron: %lld channels, %lld d_in_proj, latent %lld, max FF %lld,"
-                         " expert staging %.1f + %.1f MiB\n", (long long) ch, (long long) (2 * DI + 2 * NG * DS + DTR),
-                         (long long) LAT, (long long) max_ff,
-                         (double) nem_up_stage_bytes * m->top_k / (1 << 20),
-                         (double) nem_down_stage_bytes * m->top_k / (1 << 20));
+            // The resident expert cache: each MoE layer gets as many slots as its share of the free VRAM allows
+            // (LRU), so a decode step only gathers the experts it has not kept.  A slot is a straight copy of one
+            // expert's [up | down], so the outputs do not depend on the cache.  STRATA_Q36_NEM_NO_CACHE=1: gather
+            // every selected expert each step (the pre-cache behavior).
+            nem_cache.assign(m->layers.size(), NemCache{});
+            {
+                const bool no_cache = std::getenv("STRATA_Q36_NEM_NO_CACHE") != nullptr;
+                int n_moe = 0;
+                size_t total = 0;
+                for (const Layer& L : m->layers)
+                    if (L.nem == strata::core::ModelGeometry::kNemMoe) {
+                        ++n_moe;
+                        total += (L.nem_src_usz + L.nem_src_dsz) * (size_t) L.nem_n_expert;
+                    }
+                size_t fr2 = 0, tot2 = 0;
+                CK(cudaMemGetInfo(&fr2, &tot2));
+                const size_t reserve = (size_t) ((std::getenv("STRATA_Q36_NEM_CACHE_RESERVE_GIB")
+                                                      ? std::atof(std::getenv("STRATA_Q36_NEM_CACHE_RESERVE_GIB"))
+                                                      : 4.0) * (double) (1ull << 30));
+                const size_t budget = no_cache || fr2 <= reserve ? 0 : fr2 - reserve;
+                const double frac = total ? std::min(1.0, (double) budget / (double) total) : 0.0;
+                size_t used = 0;
+                if (n_moe > 0 && total > 0)
+                    for (size_t l = 0; l < m->layers.size(); ++l) {
+                        const Layer& L = m->layers[l];
+                        if (L.nem != strata::core::ModelGeometry::kNemMoe) continue;
+                        const size_t eb = L.nem_src_usz + L.nem_src_dsz;
+                        int s = (int) (frac * (double) L.nem_n_expert);
+                        if (s < L.nem_used) s = L.nem_used;      // the Kp current experts must never evict each other
+                        if (s > L.nem_n_expert) s = L.nem_n_expert;
+                        NemCache& C = nem_cache[l];
+                        C.slots = s;
+                        C.ebytes = eb;
+                        CK(cudaMalloc(&C.pool, (size_t) s * eb));
+                        C.id_to_slot.assign((size_t) L.nem_n_expert, -1);
+                        C.slot_id.assign((size_t) s, -1);
+                        C.age.assign((size_t) s, 0);
+                        used += (size_t) s * eb;
+                    }
+                std::fprintf(stderr, "strata-q36: Nemotron: %lld channels, %lld d_in_proj, latent %lld, max FF %lld;"
+                             " expert cache %.2f of %.2f GiB resident (%.0f%%), the rest gathered per layer\n",
+                             (long long) ch, (long long) (2 * DI + 2 * NG * DS + DTR), (long long) LAT,
+                             (long long) max_ff, (double) used / (1 << 30), (double) total / (1 << 30),
+                             total ? 100.0 * (double) used / (double) total : 0.0);
+            }
         }
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
@@ -2209,7 +2252,7 @@ struct Engine {
         mmq(L.wo, q8, nem_out, 1);
         k_add<<<grid1(N), kThreads, 0, st>>>(xres, nem_out, N);
     }
-    void nem_layer_moe(const Layer& L, float* xres, const float* h) {
+    void nem_layer_moe(const Layer& L, size_t l, float* xres, const float* h) {
         const auto& g = m->g;
         const int N = (int) g.n_embd, LAT = (int) g.moe_latent, Kp = L.nem_used, ne = L.nem_n_expert;
         const int ff = (int) L.nem_ff, FS = (int) g.n_ff_shexp;
@@ -2243,24 +2286,40 @@ struct Engine {
         }
         if (m->nem_weights_scale != 0.0f && m->nem_weights_scale != 1.0f)
             for (int k = 0; k < Kp; ++k) wts[(size_t) k] *= m->nem_weights_scale;
-        // the experts on the latent: up -> relu^2 -> down -> * weight, summed
+        // the experts on the latent, from the resident cache (gathering only the misses): up -> relu^2 -> down -> weight
         quant(h, N, 1, q8);
         mmq(L.latent_down, q8, nem_lat, 1);
         quant(nem_lat, LAT, 1, xq);   // the experts' shared input (q8 is reused for the up outputs)
-        for (int k = 0; k < Kp; ++k) {
-            const int e = ids[(size_t) k];
-            CK(cudaMemcpyAsync(nem_up_stage + (size_t) k * L.nem_src_usz, L.nem_src_u + (size_t) e * L.nem_src_usz,
-                               L.nem_src_usz, cudaMemcpyHostToDevice, st));
-            CK(cudaMemcpyAsync(nem_down_stage + (size_t) k * L.nem_src_dsz, L.nem_src_d + (size_t) e * L.nem_src_dsz,
-                               L.nem_src_dsz, cudaMemcpyHostToDevice, st));
-        }
-        CK(cudaStreamSynchronize(st));
         CK(cudaMemsetAsync(nem_expsum, 0, (size_t) LAT * 4, st));
-        for (int k = 0; k < Kp; ++k) {
-            K::iq_mmvq(L.nem_up_type, nem_up_stage + (size_t) k * L.nem_src_usz, xq, nem_hff, LAT, ff, 1, st);
+        NemCache& C = nem_cache[l];
+        int slot_of[64];
+        for (int k = 0; k < Kp; ++k) {   // first pass: bring every selected expert home (the copies batched, stream-ordered)
+            const int e = ids[(size_t) k];
+            int slot = C.id_to_slot[(size_t) e];
+            if (slot < 0) {   // a miss: evict the least recently used slot and copy this expert's [up | down] in
+                int victim = 0;
+                for (int s = 1; s < C.slots; ++s)
+                    if (C.age[(size_t) s] < C.age[(size_t) victim]) victim = s;
+                if (C.slot_id[(size_t) victim] >= 0) C.id_to_slot[(size_t) C.slot_id[(size_t) victim]] = -1;
+                slot = victim;
+                C.id_to_slot[(size_t) e] = slot;
+                C.slot_id[(size_t) slot] = e;
+                uint8_t* up = C.pool + (size_t) slot * C.ebytes;
+                CK(cudaMemcpyAsync(up, L.nem_src_u + (size_t) e * L.nem_src_usz, L.nem_src_usz,
+                                   cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(up + L.nem_src_usz, L.nem_src_d + (size_t) e * L.nem_src_dsz, L.nem_src_dsz,
+                                   cudaMemcpyHostToDevice, st));
+            }
+            C.age[(size_t) slot] = ++C.tick;
+            slot_of[k] = slot;
+        }
+        for (int k = 0; k < Kp; ++k) {   // second pass: up -> relu^2 -> down -> weight, summed
+            const uint8_t* up = C.pool + (size_t) slot_of[k] * C.ebytes;
+            const uint8_t* dn = up + L.nem_src_usz;
+            K::iq_mmvq(L.nem_up_type, up, xq, nem_hff, LAT, ff, 1, st);
             k_relu_sqr<<<grid1(ff), kThreads, 0, st>>>(nem_hff, ff);
             quant(nem_hff, ff, 1, q8);
-            K::iq_mmvq(L.nem_down_type, nem_down_stage + (size_t) k * L.nem_src_dsz, q8, nem_dout, ff, LAT, 1, st);
+            K::iq_mmvq(L.nem_down_type, dn, q8, nem_dout, ff, LAT, 1, st);
             k_axpy<<<grid1(LAT), kThreads, 0, st>>>(nem_expsum, nem_dout, wts[(size_t) k], LAT);
         }
         quant(nem_expsum, LAT, 1, q8);
@@ -2283,7 +2342,7 @@ struct Engine {
                 k_rms<<<1, kThreads, 0, st>>>(x, L.attn_norm, h, N, m->eps);
                 if (L.nem == strata::core::ModelGeometry::kNemMamba) nem_layer_mamba(L, l, x, h);
                 else if (L.nem == strata::core::ModelGeometry::kNemAttn) nem_layer_attn(L, l, x, h, p0 + r);
-                else nem_layer_moe(L, x, h);
+                else nem_layer_moe(L, l, x, h);
             }
             k_rms<<<1, kThreads, 0, st>>>(x, m->out_norm, hmain + (size_t) r * N, N, m->eps);
         }
