@@ -1159,8 +1159,9 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
             if (n.nem == strata::core::ModelGeometry::kNemMamba) {
                 n.nem_in = mat_any(L(l, "ssm_in.weight"));
                 n.nem_out = mat_any(L(l, "ssm_out.weight"));
-                n.nem_in_scale = f32(L(l, "ssm_in.scale"));
-                n.nem_out_scale = f32(L(l, "ssm_out.scale"));
+                size_t sc = 0;   // the per-tensor scales exist only for NVFP4 SSM weights (Bolt), not a K-quant (Super)
+                n.nem_in_scale = gm.find(L(l, "ssm_in.scale"), &sc) ? f32(L(l, "ssm_in.scale")) : nullptr;
+                n.nem_out_scale = gm.find(L(l, "ssm_out.scale"), &sc) ? f32(L(l, "ssm_out.scale")) : nullptr;
                 n.nem_conv = f32(L(l, "ssm_conv1d.weight"));
                 n.nem_conv_b = f32(L(l, "ssm_conv1d.bias"));
                 n.nem_dt_b = f32(L(l, "ssm_dt.bias"));
@@ -2217,10 +2218,13 @@ struct Engine {
 
     // ---- Nemotron 3.5 (nemotron_h_moe): mamba-2 / attention (NoPE) / latent MoE, one token at a time.  The routed
     // experts are gathered per layer from the mapped file into device staging (a 22 GB model on a 19 GiB card).
-    /// y [n_out] = iq(W) x [n_in]: x's q8_1 image, then iq_mmvq (NVFP4 and the iq formats the native MMVQ rejects).
+    /// y [n_out] = iq(W) x [n_in]: x's q8_1 image, then the kernel the type asks for - the native MMVQ for the
+    /// K/i-quants it takes (incl. Q6_K, which the iq_mmvq dispatch lacks), the iq kernels for the QAT formats it
+    /// does not (NVFP4, PTQ1_0).
     void nem_mm_iq(const Mat& w, const float* xin, float* out, int n_in, int n_out) {
         quant(xin, n_in, 1, q8);
-        K::iq_mmvq(w.type, w.d, q8, out, n_in, n_out, 1, st);
+        if (K::native_mmvq_supported(w.type)) K::native_mmvq(w.type, w.d, q8, out, n_in, n_out, 1, st);
+        else K::iq_mmvq(w.type, w.d, q8, out, n_in, n_out, 1, st);
     }
     void nem_layer_mamba(const Layer& L, size_t l, float* xres, const float* h) {
         const auto& g = m->g;

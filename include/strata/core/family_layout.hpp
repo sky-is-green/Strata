@@ -246,7 +246,6 @@ inline std::vector<TensorWant> nemotron_layer_tensors(const ModelGeometry& g, in
     add("attn_norm.weight", {N});
     if (kind == LayerKind::Mamba) {
         add("ssm_in.weight", {N, DIP});
-        add("ssm_in.scale", {1});
         add("ssm_conv1d.weight", {g.ssm_d_conv, XBC});
         add("ssm_conv1d.bias", {XBC});
         add("ssm_dt.bias", {DTR});
@@ -254,7 +253,8 @@ inline std::vector<TensorWant> nemotron_layer_tensors(const ModelGeometry& g, in
         add("ssm_d", {1, DTR});
         add("ssm_norm.weight", {DI / NG, NG});
         add("ssm_out.weight", {DI, N});
-        add("ssm_out.scale", {1});
+        // `ssm_in.scale` / `ssm_out.scale` exist only for the NVFP4 SSM weights (Bolt); a K-quant SSM (Super) has
+        // none, so they are optional (optional_layer_tensors below)
     } else if (kind == LayerKind::Attention) {
         add("attn_q.weight", {N, g.n_head * g.head_dim});
         add("attn_k.weight", {N, g.n_head_kv * g.head_dim});
@@ -271,12 +271,14 @@ inline std::vector<TensorWant> nemotron_layer_tensors(const ModelGeometry& g, in
         add("ffn_up_shexp.weight", {N, FS});
         add("ffn_down_shexp.weight", {FS, N});
     } else if (kind == LayerKind::Mtp) {
-        // the NextN/MTP block (Super) folds an attention sub-layer and a latent-MoE sub-layer into one block
+        // the NextN/MTP block (Super) folds an attention sub-layer and a latent-MoE sub-layer into one block, with
+        // the input fusion (nextn.eh_proj over concat(enorm(embedding), hnorm(hidden)) and shared_head_norm)
         const int64_t FF = (size_t) layer < g.nem_ff.size() ? (int64_t) g.nem_ff[(size_t) layer] : g.n_ff;
         add("attn_q.weight", {N, g.n_head * g.head_dim});
         add("attn_k.weight", {N, g.n_head_kv * g.head_dim});
         add("attn_v.weight", {N, g.n_head_kv * g.head_dim});
         add("attn_output.weight", {g.n_head * g.head_dim, N});
+        add("post_attention_norm.weight", {N});
         add("ffn_gate_inp.weight", {N, -1});
         add("exp_probs_b.bias", {-1});
         add("ffn_latent_down.weight", {N, LAT});
@@ -285,6 +287,10 @@ inline std::vector<TensorWant> nemotron_layer_tensors(const ModelGeometry& g, in
         add("ffn_down_exps.weight", {FF, LAT, -1});
         add("ffn_up_shexp.weight", {N, FS});
         add("ffn_down_shexp.weight", {FS, N});
+        add("nextn.eh_proj.weight", {2 * N, N});
+        add("nextn.enorm.weight", {N});
+        add("nextn.hnorm.weight", {N});
+        add("nextn.shared_head_norm.weight", {N});
     }
     return t;
 }
@@ -360,6 +366,16 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
 /// Tensors a layer MAY carry: present in the Scion container (embedded correction branches), absent in the
 /// base qwen35moe files.  They are shape-checked and named when present, never required.
 inline std::vector<TensorWant> optional_layer_tensors(const ModelGeometry& g, int64_t layer) {
+    if (g.family == strata::ModelFamily::NemotronHMoe) {
+        // the per-tensor SSM scales exist only when the ssm_in / ssm_out weights are NVFP4 (Bolt); a K-quant SSM
+        // (Super's Q6_K) carries its scales in the blocks and has no such tensors
+        std::vector<TensorWant> t;
+        if (layer_kind(g, layer) == LayerKind::Mamba) {
+            t.push_back({"ssm_in.scale", {1}});
+            t.push_back({"ssm_out.scale", {1}});
+        }
+        return t;
+    }
     if (g.family != strata::ModelFamily::Qwen35Moe) return {};
     const int64_t N = g.n_embd, NE = g.n_expert, R = 512, RR = 256;   // the release's correction ranks
     std::vector<TensorWant> t;
