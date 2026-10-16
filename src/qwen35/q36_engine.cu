@@ -900,11 +900,31 @@ struct Layer {
     Mat corr_a, corr_b;
     Mat moe_corr_a, moe_corr_b;
     Mat router_corr_a, router_corr_b;
+    // ------------------------------------------------------------------------------------ Nemotron 3.5 (nemotron_h_moe)
+    // A block is exactly one of mamba-2 (`nem` 0), attention (1) or a latent MoE (2), never two; `attn` is set for
+    // the attention blocks and the mamba/MoE blocks' driver is chosen by `nem`.  The routed experts of a MoE block
+    // work on `moe_latent` (not n_embd) and have no gate, and every MoE block carries its OWN expert count and FF
+    // width (`nem_n_expert`, `nem_ff`) - the header's expert_count is only the upper bound.
+    int nem = -1;
+    // mamba-2: ssm_in -> (z | xBC | dt) -> conv -> selective scan -> ssm_out
+    Mat nem_in, nem_out;
+    const float *nem_in_scale = nullptr, *nem_out_scale = nullptr;   // the NVFP4 per-tensor scales
+    const float *nem_conv = nullptr, *nem_conv_b = nullptr, *nem_dt_b = nullptr;
+    const float *nem_a = nullptr, *nem_d = nullptr, *nem_norm = nullptr;
+    // latent MoE: the router on the pre-latent input, squared-ReLU experts, sigmoid gating with exp_probs_b
+    int nem_n_expert = 0;
+    int64_t nem_ff = 0;
+    const float* exp_probs_b = nullptr;
+    Mat latent_down, latent_up, nem_up_shexp, nem_down_shexp;
+    int nem_up_type = -1, nem_down_type = -1;   // the routed expert tensors' GGUF types (the layout is built at load)
+    const uint8_t *nem_src_u = nullptr, *nem_src_d = nullptr;   // the GGUF expert tensors (the mapped file stays open)
+    size_t nem_src_usz = 0, nem_src_dsz = 0;
 };
 
 struct Model {
     strata::core::ModelGeometry g;
     std::shared_ptr<strata::GgufModel> file;   // kept mapped: the experts are placed after the engine's buffers
+    bool nemotron = false;                     // Nemotron 3.5: mamba-2 / attention / latent MoE blocks (per `Layer::nem`)
     bool hybrid = false;                       // not every expert fits in VRAM: slots + the CPU pool
     // the packed Q8_0 decode copies (gguf weights, packed copy, bytes): given back when that lets every expert fit
     std::vector<std::tuple<const uint8_t*, uint8_t*, size_t>> packed;
@@ -982,18 +1002,29 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
     const strata::GgufModel& gm = *m.file;
     if (!strata::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;
-    if (m.g.family != strata::ModelFamily::Qwen35Moe) {
-        err = "strata-q36 runs Qwen3.6-35B-A3B (qwen35moe) files only";
+    if (m.g.family != strata::ModelFamily::Qwen35Moe && m.g.family != strata::ModelFamily::NemotronHMoe) {
+        err = "strata-q36 runs Qwen3.6-35B-A3B (qwen35moe) and Nemotron 3.5 (nemotron_h_moe) files only";
         return false;
     }
     size_t checked = 0;
     if (!strata::core::check_gguf_layout(gm, m.g, err, &checked)) return false;
     const auto& g = m.g;
-    if (g.head_dim != 256 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 || g.n_expert > 512 || m.top_k > 15) {
+    const bool nem = g.family == strata::ModelFamily::NemotronHMoe;
+    m.nemotron = nem;
+    if (nem) {
+        // Nemotron 3.5: mamba-2 + attention (head 128) + a latent MoE; the experts' per-layer counts and FF widths
+        // are the blocks' own, so only the shapes the kernels fix are checked here
+        if (g.head_dim != 128 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 || g.ssm_dt_rank <= 0 ||
+            g.moe_latent <= 0 || g.moe_latent % 256 != 0 || g.n_expert > 512) {
+            err = "a Nemotron geometry this driver's kernels do not take (head 128, state 128, conv 4, a latent of whole "
+                  "256 blocks, <= 512 experts)";
+            return false;
+        }
+    } else if (g.head_dim != 256 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 || g.n_expert > 512 || m.top_k > 15) {
         err = "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15)";
         return false;
     }
-    const std::string p = "qwen35moe.";
+    const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
     if (const strata::MetaValue* v = gm.meta().get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
@@ -1043,6 +1074,28 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         }
         return w;
     };
+    // a matrix the iq kernels take (NVFP4 / type 40, the mamba-2 ssm_in / ssm_out) as well as the native ones:
+    // a raw device copy of the GGUF blocks, like `mat` but without the native-MMVQ filter
+    auto mat_any = [&](const std::string& name) -> Mat {
+        size_t s = 0;
+        const strata::TensorInfo* t = find(name, s);
+        Mat w;
+        w.type = (int) t->type;
+        w.n_in = (int) t->shape[0];
+        w.n_out = (int) t->shape[1];
+        if (!K::native_mmvq_supported(w.type) && !K::iq_supported(w.type)) {
+            std::fprintf(stderr, "strata-q36: %s is %s, which neither the native MMVQ nor the iq kernels take\n",
+                         name.c_str(), t->type_name());
+            std::exit(1);
+        }
+        const uint64_t nb = strata::tensor_payload_bytes(*t);
+        uint8_t* d = nullptr;
+        CK(cudaMalloc(&d, nb));
+        CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
+        bytes += nb;
+        w.d = d;
+        return w;
+    };
     auto L = [](int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
     // the embedded corrections (optional): a raw device copy per factor.  Type 43 is the same 34-byte g128
     // block as PQ2_0, so it is loaded as 142 (the fork's own import rule) and multiplies the q8_1 image; the
@@ -1073,6 +1126,59 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     (void) want_mtp;
     m.has_mtp = g.n_mtp_layers > 0;
     for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) {
+        if (nem) {
+            // Nemotron 3.5: attn_norm on every block, then the block's own kind.  The per-layer expert count is the
+            // router tensor's own ne[1] (240..496 in Bolt), never the header's global expert_count.
+            Layer& n = m.layers[(size_t) l];
+            n.nem = (int) g.nem_kind[(size_t) l];
+            n.attn = n.nem == strata::core::ModelGeometry::kNemAttn;
+            n.attn_norm = f32(L(l, "attn_norm.weight"));
+            if (n.nem == strata::core::ModelGeometry::kNemMamba) {
+                n.nem_in = mat_any(L(l, "ssm_in.weight"));
+                n.nem_out = mat_any(L(l, "ssm_out.weight"));
+                n.nem_in_scale = f32(L(l, "ssm_in.scale"));
+                n.nem_out_scale = f32(L(l, "ssm_out.scale"));
+                n.nem_conv = f32(L(l, "ssm_conv1d.weight"));
+                n.nem_conv_b = f32(L(l, "ssm_conv1d.bias"));
+                n.nem_dt_b = f32(L(l, "ssm_dt.bias"));
+                n.nem_a = f32(L(l, "ssm_a"));
+                n.nem_d = f32(L(l, "ssm_d"));
+                n.nem_norm = f32(L(l, "ssm_norm.weight"));
+            } else if (n.nem == strata::core::ModelGeometry::kNemAttn) {
+                n.wq = mat_any(L(l, "attn_q.weight"));
+                n.wk = mat_any(L(l, "attn_k.weight"));
+                n.wv = mat_any(L(l, "attn_v.weight"));
+                n.wo = mat_any(L(l, "attn_output.weight"));
+            } else {   // a latent MoE block: no mixer, and no gate on the experts
+                size_t sr = 0;
+                const strata::TensorInfo* tr = find(L(l, "ffn_gate_inp.weight"), sr);
+                n.nem_n_expert = (int) tr->shape[1];
+                n.router = f32(L(l, "ffn_gate_inp.weight"));
+                n.exp_probs_b = f32(L(l, "exp_probs_b.bias"));
+                n.latent_down = mat_any(L(l, "ffn_latent_down.weight"));
+                n.latent_up = mat_any(L(l, "ffn_latent_up.weight"));
+                n.nem_up_shexp = mat_any(L(l, "ffn_up_shexp.weight"));
+                n.nem_down_shexp = mat_any(L(l, "ffn_down_shexp.weight"));
+                size_t su = 0, sd = 0;
+                const strata::TensorInfo* tu = find(L(l, "ffn_up_exps.weight"), su);
+                const strata::TensorInfo* td = find(L(l, "ffn_down_exps.weight"), sd);
+                n.nem_ff = (int64_t) td->shape[0];   // [ff, latent, n_exp]: this block's own expert FF width
+                // Bolt's experts are IQ2_XXS, which the grouped native path has no `down` kernel for: they go through
+                // iq_mmvq / native expert kernels that take the iq formats (type 40 NVFP4 the same way), so gate on iq.
+                if (!K::iq_supported((int) tu->type) || !K::iq_supported((int) td->type)) {
+                    err = L(l, "the latent experts are ") + tu->type_name() + "/" + td->type_name() +
+                          ", which the iq kernels do not take";
+                    return false;
+                }
+                n.nem_up_type = (int) tu->type;
+                n.nem_down_type = (int) td->type;
+                n.nem_src_u = gm.shard(su).tensor_data(*tu);
+                n.nem_src_d = gm.shard(sd).tensor_data(*td);
+                n.nem_src_usz = (size_t) n.nem_ff * K::iq_row_bytes(n.nem_up_type, g.moe_latent);
+                n.nem_src_dsz = (size_t) g.moe_latent * K::iq_row_bytes(n.nem_down_type, n.nem_ff);
+            }
+            continue;
+        }
         const bool is_mtp = l == g.n_layers;
         Layer& y = is_mtp ? m.mtp : m.layers[(size_t) l];
         y.attn = is_mtp || strata::core::is_qsa_layer(g, l);
@@ -3009,6 +3115,15 @@ int strata::qwen35::run(int argc, char** argv) {
         if (!load(model, m, err, mtp_d > 0, sidecar_path)) { std::fprintf(stderr, "strata-q36: %s\n", err.c_str()); return 1; }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
+        return 1;
+    }
+    if (m.nemotron) {
+        // The weights load (and check_gguf_layout has validated every tensor), but the compute path is not in this
+        // driver yet: the mamba-2 block (`ssm_scan`), the head_dim-128 attention without a query gate, and the latent
+        // MoE (experts on moe_latent, squared-ReLU, sigmoid gating + exp_probs_b + weights_norm + scale 5) are the
+        // next steps (NEXT-SESSION-NEMOTRON.md 2-3).  Refuse here, before the expert placement, rather than mis-run.
+        std::fprintf(stderr, "strata-q36: Nemotron 3.5 (nemotron_h_moe): the weights load, but this build has no compute "
+                             "path for the family yet (the mamba-2 block and the latent MoE are the next steps)\n");
         return 1;
     }
     Engine E;
