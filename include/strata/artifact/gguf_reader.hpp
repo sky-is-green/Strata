@@ -371,10 +371,13 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
         v.elem = (MetaType)c.read<uint32_t>();
         v.count = c.read<uint64_t>();
         if (v.count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
-        v.items.reserve((size_t)std::min<uint64_t>(v.count, 64));
+        // Strings and huge arrays keep a 64-entry sample (only the count matters for those); a small numeric
+        // array is kept whole because the per-layer recipes read every entry (Nemotron 3.5's block arrays).
+        const bool keep_all = v.elem != MetaType::STRING && v.count <= 8192;
+        v.items.reserve((size_t)std::min<uint64_t>(v.count, keep_all ? (uint64_t) 8192 : 64));
         for (uint64_t i = 0; i < v.count; ++i) {
             MetaValue e = read_value(c, v.elem, depth + 1);
-            if (i < 64) v.items.push_back(std::move(e)); // keep a sample; the count is what matters
+            if (keep_all || i < 64) v.items.push_back(std::move(e));
         }
         break;
     }
@@ -823,11 +826,44 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
 /// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.8-Flash-Next
 /// (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B (qwen35moe) must
 /// carry every key its geometry is read from (core::geometry_from_gguf).
+/// Nemotron 3.5 (nemotron_h_moe): the scalar keys and the per-layer arrays the recipe needs.  The expert
+/// count of a layer itself comes from the router tensor's shape at load time (the header's expert_count is
+/// the upper bound), so it is only checked to exist here.
+inline std::string check_architecture_nemotron_h_moe(const GgufFile& g) {
+    static const char* const keys[] = {
+        "nemotron_h_moe.block_count", "nemotron_h_moe.embedding_length",
+        "nemotron_h_moe.attention.head_count", "nemotron_h_moe.attention.key_length",
+        "nemotron_h_moe.attention.value_length", "nemotron_h_moe.expert_count",
+        "nemotron_h_moe.expert_shared_feed_forward_length", "nemotron_h_moe.ssm.conv_kernel",
+        "nemotron_h_moe.ssm.state_size", "nemotron_h_moe.ssm.group_count", "nemotron_h_moe.ssm.time_step_rank",
+        "nemotron_h_moe.ssm.inner_size", "nemotron_h_moe.moe_latent_size",
+    };
+    for (const char* k : keys) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (!v->is_num()) return std::string(k) + " is not a number";
+    }
+    static const char* const arrays[] = {
+        "nemotron_h_moe.attention.head_count_kv", "nemotron_h_moe.expert_used_count",
+        "nemotron_h_moe.expert_feed_forward_length",
+    };
+    const uint64_t n = g.get("nemotron_h_moe.block_count")->u;
+    for (const char* k : arrays) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (v->type != MetaType::ARRAY || v->count != n)
+            return std::string(k) + ": an array of block_count entries is required (the per-layer recipe; a "
+                                  "scalar value is the pre-3.5 Nemotron-H format, which this build does not read)";
+    }
+    return {};
+}
+
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
+    if (family == ModelFamily::NemotronHMoe) return check_architecture_nemotron_h_moe(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

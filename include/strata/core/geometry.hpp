@@ -59,6 +59,17 @@ struct ModelGeometry {
     ModelFamily family = ModelFamily::Qwen4Exp;
     int64_t n_mtp_layers = 0;       ///< MTP blocks inside the model file, after the trunk (qwen35moe: blk.40)
 
+    // Nemotron 3.5 (nemotron_h_moe): the per-layer recipe.  Empty for the other families.  Every block is
+    // mamba-2, attention or MoE, and the MoE blocks differ from one another ("puzzle"): each carries its own
+    // expert count, top-k and FF width.  The arrays come from the file's metadata (per-layer keys) and, for
+    // the expert count, from the router tensor's own shape (the loader is the authority for that).
+    static constexpr uint8_t kNemMamba = 0, kNemAttn = 1, kNemMoe = 2;
+    std::vector<uint8_t> nem_kind;  ///< n_layers entries: kNemMamba / kNemAttn / kNemMoe
+    std::vector<uint8_t> nem_used;  ///< per MoE layer: experts per token
+    std::vector<uint16_t> nem_ff;   ///< per MoE layer: the expert FFN width (<= 65535; Bolt: 1536..2560)
+    int64_t moe_latent = 0;         ///< moe_latent_size: the experts work on this width (0: on n_embd directly)
+    int64_t ssm_dt_rank = 0;        ///< ssm.time_step_rank: the scan's heads (mamba-2; = ssm_v_heads for qwen35moe)
+
     constexpr bool has_indexer() const { return idx_q_heads > 0; }              ///< false: dense attention only
     constexpr bool has_hyper_connections() const { return hc > 0; }             ///< false: plain pre-norm residual
     constexpr int64_t hc_dim() const { return hc * n_embd; }

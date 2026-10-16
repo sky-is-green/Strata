@@ -64,6 +64,12 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         num("nextn_predict_layers", g.n_mtp_layers);
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
+    } else if (family == strata::ModelFamily::NemotronHMoe) {
+        num("ssm.time_step_rank", g.ssm_dt_rank);
+        num("moe_latent_size", g.moe_latent);
+        g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
+        g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
+        g.qsa_interval = 0;                 // no fixed GDN/attention pattern: nem_kind below is the truth
     } else {
         num("hyper_connection.count", g.hc);
         num("hyper_connection.low_rank", g.hc_lr);
@@ -81,15 +87,60 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         err = buf;
         return false;
     };
+    if (family == strata::ModelFamily::NemotronHMoe) {
+        // The per-layer recipe: a block is mamba-2 when its head_count_kv and its FF are both 0, attention
+        // when only the FF is 0, MoE when it has an FF; each MoE block carries its own top-k and FF width.
+        const strata::MetaValue* kv = meta.get(p + "attention.head_count_kv");
+        const strata::MetaValue* ff = meta.get(p + "expert_feed_forward_length");
+        const strata::MetaValue* used = meta.get(p + "expert_used_count");
+        if (kv == nullptr || ff == nullptr || used == nullptr) return bad("a per-layer key is missing");
+        g.nem_kind.assign((size_t) g.n_layers, ModelGeometry::kNemMoe);
+        g.nem_used.assign((size_t) g.n_layers, 0);
+        g.nem_ff.assign((size_t) g.n_layers, 0);
+        int64_t kv_heads = 0, max_used = 0, max_ff = 0;
+        for (int64_t i = 0; i < g.n_layers; ++i) {
+            const int64_t kvi = (int64_t) kv->items[(size_t) i].num();
+            const int64_t ffi = (int64_t) ff->items[(size_t) i].num();
+            const int64_t ui = (int64_t) used->items[(size_t) i].num();
+            if (kvi == 0 && ffi == 0) {
+                g.nem_kind[(size_t) i] = ModelGeometry::kNemMamba;
+            } else if (kvi != 0 && ffi == 0) {
+                g.nem_kind[(size_t) i] = ModelGeometry::kNemAttn;
+                if (kv_heads == 0) kv_heads = kvi;
+                else if (kv_heads != kvi) return bad("the attention layers disagree on attention.head_count_kv");
+            } else {
+                if (ui <= 0 || ui > 255 || ffi <= 0 || ffi > 65535)
+                    return bad("an expert_used_count / expert_feed_forward_length entry is out of range");
+                g.nem_used[(size_t) i] = (uint8_t) ui;
+                g.nem_ff[(size_t) i] = (uint16_t) ffi;
+                max_used = std::max(max_used, ui);
+                max_ff = std::max(max_ff, ffi);
+            }
+        }
+        if (kv_heads != 0) g.n_head_kv = kv_heads;   // the generic read above saw an array and kept the default
+        g.n_expert_used = max_used;
+        g.n_ff = max_ff;
+        int64_t n_moe = 0;
+        for (uint8_t k : g.nem_kind) n_moe += (k == ModelGeometry::kNemMoe);
+        if (n_moe == 0) return bad("no MoE block in the recipe");
+    }
     if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 || g.n_expert <= 0 ||
         top_k <= 0 || top_k > g.n_expert || g.n_ff <= 0 || g.ssm_state_size <= 0 || g.ssm_k_heads <= 0 ||
-        g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 2)
+        g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 0 || (g.qsa_interval > 0 && g.qsa_interval < 2))
         return bad("a geometry key is zero or out of range");
     if (value_length >= 0 && value_length != key_length) return bad("attention.key_length != attention.value_length");
-    if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads) return bad("ssm.inner_size != ssm.state_size * ssm.time_step_rank");
+    if (family == strata::ModelFamily::NemotronHMoe) {
+        // mamba-2: inner_size = dt_rank * head_dim with head_dim = inner_size / dt_rank, and the B/C groups divide it
+        if (g.ssm_value_dim % g.ssm_v_heads || g.ssm_value_dim % g.ssm_k_heads)
+            return bad("ssm.inner_size is not a multiple of ssm.time_step_rank / ssm.group_count");
+        top_k = g.n_expert_used;             // the per-layer values are in nem_used
+    } else if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads) {
+        return bad("ssm.inner_size != ssm.state_size * ssm.time_step_rank");
+    }
     if (g.ssm_v_heads % g.ssm_k_heads) return bad("ssm.time_step_rank is not a multiple of ssm.group_count");
     if (g.n_head % g.n_head_kv) return bad("attention.head_count is not a multiple of attention.head_count_kv");
-    if (g.n_layers % g.qsa_interval) return bad("the layer count is not a multiple of full_attention_interval");
+    if (g.qsa_interval > 0 && g.n_layers % g.qsa_interval)
+        return bad("the layer count is not a multiple of full_attention_interval");
     return true;
 }
 
