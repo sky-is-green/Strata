@@ -2972,6 +2972,7 @@ class Service:
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
+        self.decision_head: dict | None = None        # the run config's `decision_head` (POST /v1/verdict)
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
@@ -4020,6 +4021,31 @@ class Service:
             if s > 0:
                 vec = [float(v) / s for v in vec]
         return vec, len(ids)
+
+    def verdict(self, task: str, candidate: str, system: str | None = None) -> dict:
+        """The decision head's readout for one (task, candidate): the model judges, and the head reads the
+        judge prompt's last hidden state through the engine's `emb=`.  Pure Python; no numpy, no torch.
+
+        -> {"p_correct", "threshold", "accept", "tokens", "ms"}.  ValueError when no head is configured or the
+        prompt cannot be built."""
+        head = self.decision_head
+        if head is None:
+            raise ValueError('no decision head is configured (set "decision_head" in the run config)')
+        body = DECISION_BODY.format(task=task, candidate=candidate)
+        messages = [{"role": "system", "content": system or DECISION_SYSTEM},
+                    {"role": "user", "content": body}]
+        try:
+            prompt = self.template.render(messages, add_generation_prompt=True, enable_thinking=False)
+        except TemplateRequestError:                     # a template without thinking control
+            prompt = self.template.render(messages, add_generation_prompt=True)
+        t0 = time.time()
+        vec, n = self.embed_text(prompt)                 # raw vector, one judge pass through the engine
+        z = head["b"]
+        for wi, mi, si, vi in zip(head["w"], head["mu"], head["sd"], vec):
+            z += wi * ((vi - mi) / si)
+        p = 1.0 / (1.0 + math.exp(-(head["a"] * z + head["c"])))
+        return {"p_correct": p, "threshold": head["threshold"], "accept": p >= head["threshold"],
+                "tokens": n, "ms": round((time.time() - t0) * 1000, 1)}
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
@@ -5249,6 +5275,17 @@ def make_handler(svc: Service):
                                  "data": [{"object": "embedding", "index": 0, "embedding": vec}],
                                  "usage": {"prompt_tokens": n, "total_tokens": n}})
 
+        def _verdict(self, req):
+            """POST /v1/verdict {"task": ..., "candidate": ... [, "system": ...]}: the decision head's
+            p_correct for that candidate (the run config must carry a `decision_head` path)."""
+            task, candidate = req.get("task"), req.get("candidate")
+            if not isinstance(task, str) or not task.strip():
+                raise ValueError("task: a non-empty string")
+            if not isinstance(candidate, str) or not candidate.strip():
+                raise ValueError("candidate: a non-empty string")
+            system = req.get("system") if isinstance(req.get("system"), str) else None
+            self._json(200, {"model": svc.model, **svc.verdict(task, candidate, system)})
+
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
             if path.startswith("/fonts/"):
@@ -5528,6 +5565,8 @@ def make_handler(svc: Service):
                     self._apply_template(req)
                 elif path in ("/embedding", "/v1/embeddings"):
                     self._embeddings(req, path)
+                elif path == "/v1/verdict":
+                    self._verdict(req)
                 elif path == "/v1/images/generations":
                     self._images(req)
                 else:
@@ -6473,6 +6512,31 @@ def lift_reasoning_effort_arg(cfg: dict) -> None:
 SAMPLING_ALIASES = {"repeat_penalty": "repetition_penalty", "repeat_last_n": "penalty_last_n"}
 
 
+#: The decision head's judge prompt (the study's wording; the head is format-locked to it).
+DECISION_SYSTEM = "You are a decision function. Reply with the answer label only."
+DECISION_BODY = ("Question: {task}\nCandidate answer: {candidate}\n"
+                 "Is the candidate answer correct?\nA. Yes\nB. No\n")
+
+
+def load_decision_head(path: str) -> dict:
+    """The decision head JSON (the study's export schema) as the readout's constants.
+
+    `weights`: w, mu, sd (same length), b, and the Platt pair.  `test.threshold` becomes the default
+    accept threshold.  A malformed file refuses to start the server, as a bad sampling default does.
+    """
+    h = json.loads(Path(path).read_text(encoding="utf-8"))
+    w = h["weights"]
+    out = {"path": str(path),
+           "w": [float(v) for v in w["w"]], "mu": [float(v) for v in w["mu"]], "sd": [float(v) for v in w["sd"]],
+           "b": float(w["b"]), "a": float(w["platt"][0]), "c": float(w["platt"][1]),
+           "threshold": float((h.get("test") or {}).get("threshold") or 0.5),
+           "model": h.get("model"), "dim": len(w["w"])}
+    if not (len(out["mu"]) == len(out["sd"]) == out["dim"]) or out["dim"] < 1:
+        raise ValueError(f"weights w/mu/sd must be three equal-length arrays (got "
+                         f"{out['dim']}/{len(out['mu'])}/{len(out['sd'])})")
+    return out
+
+
 def sampling_defaults_from_config(cfg: dict) -> dict:
     """The run config's optional `sampling` block: defaults for the sampling fields a request leaves out, so
     a plain client gets configured sampling instead of greedy.  Supported: temperature, top_p, top_k, min_p,
@@ -6776,6 +6840,13 @@ def main() -> int:
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    if cfg.get("decision_head"):                        # the JEV head behind POST /v1/verdict (opt-in)
+        try:
+            svc.decision_head = load_decision_head(cfg["decision_head"])
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise SystemExit(f"[strata] decision_head {cfg['decision_head']}: {e}")
+        print(f"[strata] decision head: {svc.decision_head['dim']} dims from {svc.decision_head['path']} "
+              f"(threshold {svc.decision_head['threshold']:g})", flush=True)
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                     if k in ("exe", "diffusion_model", "vae", "llm", "out_dir") and isinstance(v, str)
