@@ -60,6 +60,8 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     num("ssm.inner_size", g.ssm_value_dim);
     num("full_attention_interval", g.qsa_interval);
     g.head_dim = key_length;
+    if (const strata::MetaValue* v = meta.get(p + "attention.layer_norm_rms_epsilon"))
+        if (v->is_num()) g.rms_eps = v->num();
     if (family == strata::ModelFamily::Qwen35Moe) {
         num("nextn_predict_layers", g.n_mtp_layers);
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
