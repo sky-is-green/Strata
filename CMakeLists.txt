@@ -385,6 +385,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
                           src/kernels/cuda/fused_gdn.cu
+                          src/kernels/cuda/nemotron_mamba.cu
                           src/kernels/cuda/dequant_bf16.cu
                           src/kernels/cuda/qsa_select.cu
                           src/kernels/cuda/verify_kernels.cu
@@ -661,6 +662,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(hip_q2_zero PRIVATE strata_kernels strata_hip_runtime)
     add_test(NAME hip_q2_zero COMMAND hip_q2_zero)
     list(APPEND _strata_hip_tests hip_q2_zero)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/nemotron_mamba.cpp")
+      # Nemotron 3.5's mamba-2 block against a double-precision host reference, on a real Bolt layer's weights
+      # (skips with 77 when the model is not on disk)
+      add_executable(hip_nemotron_mamba tests/hip/nemotron_mamba.cpp)
+      target_link_libraries(hip_nemotron_mamba PRIVATE strata_kernels strata_hip_runtime)
+      add_test(NAME hip_nemotron_mamba COMMAND hip_nemotron_mamba)
+      set_tests_properties(hip_nemotron_mamba PROPERTIES SKIP_RETURN_CODE 77)
+      list(APPEND _strata_hip_tests hip_nemotron_mamba)
+    endif()
     add_executable(hip_expert_cache_staging tests/hip/expert_cache_staging.cpp)
     target_link_libraries(hip_expert_cache_staging PRIVATE strata_engine)
     add_test(NAME hip_expert_cache_staging COMMAND hip_expert_cache_staging)
