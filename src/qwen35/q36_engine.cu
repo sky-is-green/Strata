@@ -50,6 +50,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__linux__)
+#include <sys/mman.h>   // the MoE expert residency's MADV_WILLNEED / MADV_COLD hints
+#endif
 #include <deque>
 #include <iostream>
 #include <map>
@@ -269,6 +272,10 @@ __global__ void k_relu_sqr(float* y, int n) {   // LLM_FFN_RELU_SQR
 __global__ void k_axpy(float* y, const float* x, float a, int n) {   // y += a * x (the expert weights)
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += a * x[i];
+}
+__global__ void k_accum_sq(const float* x, float* acc, int n) {   // the imatrix's per-channel activation energy
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) atomicAdd(&acc[i], x[i] * x[i]);
 }
 
 /// The GDN layer's alpha/beta and the conv in one launch (T = 1): k_gdn_ab's rows with four warps a block (the
@@ -1395,9 +1402,85 @@ struct Engine {
     /// The prune simulation (measurement): `STRATA_Q36_NEM_KEEP=<file>` holds, per MoE block, the kept expert ids
     /// ([layer i32][n i32][ids i32 x n]); a pruned expert is never selected.  The weights are still there - this
     /// measures the quality of the routing a pruned file would have, without rewriting the file.
+    /// STRATA_Q36_NEM_IMATRIX=<file>: accumulate, per MoE block, the input-activation energy - the latent
+    /// feeding `ffn_up_exps` and the squared-ReLU FF feeding `ffn_down_exps` - the importance matrix an expert
+    /// re-quant wants (the legacy `.dat` layout `llama-quantize` reads: sums divided by the call count).
+    float* nem_imx = nullptr;
+    int nem_imx_stride = 0;
+    std::vector<long long> nem_imx_tok;
+    /// Host-side expert residency (CachyLLama's MoE residency, work/scion/docs): keep the hot experts' mmap pages
+    /// in RAM with MADV_WILLNEED and release the cold ones with MADV_COLD (non-destructive, valid for the model's
+    /// MAP_SHARED mapping), so a model larger than RAM does not turn every expert gather into a disk fault.  A
+    /// per-MoE-block recency+frequency cache sizes the hot set (STRATA_Q36_NEM_RESIDENT, default 64).
+    struct NemRes {
+        int cap = 0;
+        std::vector<int> id_slot, slot_id;       // [n_expert] / [cap]
+        std::vector<long long> last, freq, loaded;   // [cap]
+        long long tick = 0;
+        long long hits = 0, misses = 0, evicts = 0;
+    };
+    std::vector<NemRes> nem_res;
+    bool nem_res_on = false;
+    static void madv_range(const void* p, size_t n, int advice) {
+#if defined(__linux__)
+        const uintptr_t pg = 4096, a = (uintptr_t) p & ~(pg - 1), e = ((uintptr_t) p + n + pg - 1) & ~(pg - 1);
+        if (e > a) (void) madvise((void*) a, (size_t) (e - a), advice);
+#else
+        (void) p; (void) n; (void) advice;
+#endif
+    }
+    /// Marks the block's selected experts hot: on a miss, evict the lowest recency+frequency slot (MADV_COLD) and
+    /// WILLNEED the new expert's pages.  Advisory only - the kernel decides physical residency.
+    void nem_res_touch(size_t l, const Layer& L, const std::vector<int>& ids, int Kp) {
+        NemRes& R = nem_res[l];
+        if (R.cap <= 0) return;
+        ++R.tick;
+        for (int k = 0; k < Kp; ++k) {
+            const int e = ids[(size_t) k];
+            if (e < 0 || (size_t) e >= R.id_slot.size()) continue;
+            int s = R.id_slot[(size_t) e];
+            if (s < 0) {
+                ++R.misses;
+                int victim = -1;
+                double best = 1e300;
+                for (int i = 0; i < R.cap; ++i) {
+                    if (R.slot_id[(size_t) i] < 0) { victim = i; break; }
+                    const double rec = 1.0 / (1.0 + (double) (R.tick - R.last[(size_t) i]));
+                    const double frq = (double) R.freq[(size_t) i] / (1.0 + (double) (R.tick - R.loaded[(size_t) i]));
+                    const double sc = 0.5 * rec + 0.5 * frq;
+                    if (sc < best) { best = sc; victim = i; }
+                }
+                if (victim < 0) victim = 0;
+                if (R.slot_id[(size_t) victim] >= 0) {
+                    const int oe = R.slot_id[(size_t) victim];
+                    madv_range(L.nem_src_u + (size_t) oe * L.nem_src_usz, L.nem_src_usz, MADV_COLD);
+                    madv_range(L.nem_src_d + (size_t) oe * L.nem_src_dsz, L.nem_src_dsz, MADV_COLD);
+                    R.id_slot[(size_t) oe] = -1;
+                    ++R.evicts;
+                }
+                s = victim;
+                R.slot_id[(size_t) s] = e;
+                R.id_slot[(size_t) e] = s;
+                R.loaded[(size_t) s] = R.tick;
+                R.freq[(size_t) s] = 0;
+                madv_range(L.nem_src_u + (size_t) e * L.nem_src_usz, L.nem_src_usz, MADV_WILLNEED);
+                madv_range(L.nem_src_d + (size_t) e * L.nem_src_dsz, L.nem_src_dsz, MADV_WILLNEED);
+            } else {
+                ++R.hits;
+            }
+            R.last[(size_t) s] = R.tick;
+            R.freq[(size_t) s] += 1;
+        }
+    }
+    void nem_res_stats() {
+        if (!nem_res_on) return;
+        long long h = 0, m = 0, ev = 0;
+        for (const NemRes& R : nem_res) { h += R.hits; m += R.misses; ev += R.evicts; }
+        std::fprintf(stderr, "strata-q36: Nemotron: expert residency: touches %lld, policy hit rate %.1f%%, evictions %lld\n",
+                     h + m, (h + m) ? 100.0 * (double) h / (double) (h + m) : 0.0, ev);
+    }
     std::vector<std::vector<uint8_t>> nem_keep;
-    bool nem_keep_loaded = false;
-    void nem_keep_load() {
+    bool nem_keep_loaded = false;    void nem_keep_load() {
         nem_keep_loaded = true;
         const char* p = std::getenv("STRATA_Q36_NEM_KEEP");
         if (p == nullptr) return;
@@ -1770,6 +1853,29 @@ struct Engine {
                              (long long) ch, (long long) (2 * DI + 2 * NG * DS + DTR), (long long) LAT,
                              (long long) max_ff, (double) used / (1 << 30), (double) total / (1 << 30),
                              total ? 100.0 * (double) used / (double) total : 0.0);
+            }
+            if (std::getenv("STRATA_Q36_NEM_IMATRIX")) {
+                nem_imx_stride = (int) (LAT + max_ff);
+                CK(cudaMalloc(&nem_imx, (size_t) nem_imx_stride * m->layers.size() * 4));
+                CK(cudaMemset(nem_imx, 0, (size_t) nem_imx_stride * m->layers.size() * 4));
+                nem_imx_tok.assign(m->layers.size(), 0);
+            }
+            if (const char* rn = std::getenv("STRATA_Q36_NEM_RESIDENT")) {
+                nem_res_on = true;
+                const int cap_req = std::max(1, std::atoi(rn));
+                nem_res.assign(m->layers.size(), NemRes{});
+                for (size_t l = 0; l < m->layers.size(); ++l) {
+                    const Layer& L = m->layers[l];
+                    if (L.nem != strata::core::ModelGeometry::kNemMoe) continue;
+                    NemRes& R = nem_res[l];
+                    R.cap = std::min<int>(L.nem_n_expert, cap_req);
+                    R.id_slot.assign((size_t) L.nem_n_expert, -1);
+                    R.slot_id.assign((size_t) R.cap, -1);
+                    R.last.assign((size_t) R.cap, 0);
+                    R.freq.assign((size_t) R.cap, 0);
+                    R.loaded.assign((size_t) R.cap, 0);
+                }
+                std::fprintf(stderr, "strata-q36: Nemotron: expert residency on (%d per MoE block)\n", cap_req);
             }
         }
         size_t fr = 0, tot = 0;
@@ -2335,9 +2441,14 @@ struct Engine {
             }
         }
         // the experts on the latent, from the resident cache (gathering only the misses): up -> relu^2 -> down -> weight
+        if (nem_res_on) nem_res_touch(l, L, ids, Kp);   // page the selected experts in (host residency) before the gathers
         quant(h, N, 1, q8);
         mmq(L.latent_down, q8, nem_lat, 1);
         quant(nem_lat, LAT, 1, xq);   // the experts' shared input (q8 is reused for the up outputs)
+        if (nem_imx != nullptr) {   // the up experts' input energy (once per token)
+            k_accum_sq<<<grid1(LAT), kThreads, 0, st>>>(nem_lat, nem_imx + (size_t) l * nem_imx_stride, (int) LAT);
+            ++nem_imx_tok[l];
+        }
         CK(cudaMemsetAsync(nem_expsum, 0, (size_t) LAT * 4, st));
         NemCache& C = nem_cache[l];
         int slot_of[64];
@@ -2366,6 +2477,8 @@ struct Engine {
             const uint8_t* dn = up + L.nem_src_usz;
             K::iq_mmvq(L.nem_up_type, up, xq, nem_hff, LAT, ff, 1, st);
             k_relu_sqr<<<grid1(ff), kThreads, 0, st>>>(nem_hff, ff);
+            if (nem_imx != nullptr)   // the down experts' input energy (per selected expert)
+                k_accum_sq<<<grid1(ff), kThreads, 0, st>>>(nem_hff, nem_imx + (size_t) l * nem_imx_stride + LAT, ff);
             quant(nem_hff, ff, 1, q8);
             K::iq_mmvq(L.nem_down_type, dn, q8, nem_dout, ff, LAT, 1, st);
             k_axpy<<<grid1(LAT), kThreads, 0, st>>>(nem_expsum, nem_dout, wts[(size_t) k], LAT);
@@ -2379,6 +2492,38 @@ struct Engine {
         nem_mm_iq(L.nem_down_shexp, nem_shexp, nem_shout, FS, N);
         k_add<<<grid1(N), kThreads, 0, st>>>(nem_out, nem_shout, N);
         k_add<<<grid1(N), kThreads, 0, st>>>(xres, nem_out, N);
+    }
+    /// Writes the accumulated expert imatrix in the legacy `.dat` layout `llama-quantize` reads (sums, divided by
+    /// the call count): per expert tensor, `[len][name][ncall][nval][sums]`.
+    void nem_imatrix_dump() {
+        if (nem_imx == nullptr) return;
+        CK(cudaStreamSynchronize(st));
+        std::vector<float> h((size_t) nem_imx_stride * m->layers.size());
+        CK(cudaMemcpy(h.data(), nem_imx, h.size() * 4, cudaMemcpyDeviceToHost));
+        const char* p = std::getenv("STRATA_Q36_NEM_IMATRIX");
+        FILE* f = p ? std::fopen(p, "wb") : nullptr;
+        if (f == nullptr) return;
+        int32_t n_entries = 0;
+        for (const Layer& L : m->layers) if (L.nem == strata::core::ModelGeometry::kNemMoe) ++n_entries;
+        n_entries *= 2;
+        std::fwrite(&n_entries, 4, 1, f);
+        const char* names[2] = {"ffn_up_exps.weight", "ffn_down_exps.weight"};
+        for (size_t l = 0; l < m->layers.size(); ++l) {
+            const Layer& L = m->layers[l];
+            if (L.nem != strata::core::ModelGeometry::kNemMoe) continue;
+            const int32_t nval[2] = {(int32_t) m->g.moe_latent, (int32_t) L.nem_ff};
+            for (int r = 0; r < 2; ++r) {
+                const std::string nm = "blk." + std::to_string(l) + "." + names[r];
+                const int32_t len = (int32_t) nm.size(), ncall = (int32_t) nem_imx_tok[l];
+                std::fwrite(&len, 4, 1, f);
+                std::fwrite(nm.data(), 1, nm.size(), f);
+                std::fwrite(&ncall, 4, 1, f);
+                std::fwrite(&nval[r], 4, 1, f);
+                std::fwrite(h.data() + (size_t) l * nem_imx_stride + (r ? nval[0] : 0), 4, (size_t) nval[r], f);
+            }
+        }
+        std::fclose(f);
+        std::fprintf(stderr, "strata-q36: Nemotron: expert imatrix dumped to %s (%d entries)\n", p, (int) n_entries);
     }
     void forward_nem(int T, int64_t p0, int heads) {
         const auto& g = m->g;
@@ -3505,6 +3650,11 @@ int strata::qwen35::run(int argc, char** argv) {
     const auto t0 = Clock::now();
     E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
     const double pp_ms = ms_since(t0);
+    if (std::getenv("STRATA_Q36_NEM_IMATRIX")) {   // the calibration run: dump the expert imatrix and stop
+        E.nem_res_stats();
+        E.nem_imatrix_dump();
+        return 0;
+    }
     const auto t1 = Clock::now();
     if (E.mtp_d > 0 && forced.empty() && !ff) {
         long long offered = 0, accepted = 0;
