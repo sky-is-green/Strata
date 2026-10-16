@@ -1392,6 +1392,30 @@ struct Engine {
         long long tick = 0;
     };
     std::vector<NemCache> nem_cache;
+    /// The prune simulation (measurement): `STRATA_Q36_NEM_KEEP=<file>` holds, per MoE block, the kept expert ids
+    /// ([layer i32][n i32][ids i32 x n]); a pruned expert is never selected.  The weights are still there - this
+    /// measures the quality of the routing a pruned file would have, without rewriting the file.
+    std::vector<std::vector<uint8_t>> nem_keep;
+    bool nem_keep_loaded = false;
+    void nem_keep_load() {
+        nem_keep_loaded = true;
+        const char* p = std::getenv("STRATA_Q36_NEM_KEEP");
+        if (p == nullptr) return;
+        FILE* f = std::fopen(p, "rb");
+        if (f == nullptr) return;
+        nem_keep.assign(m->layers.size(), {});
+        while (true) {
+            int32_t l = 0, n = 0;
+            if (std::fread(&l, 4, 1, f) != 1 || std::fread(&n, 4, 1, f) != 1) break;
+            std::vector<int32_t> ids((size_t) std::max(n, 0));
+            if (n > 0 && std::fread(ids.data(), 4, (size_t) n, f) != (size_t) n) break;
+            if (l < 0 || (size_t) l >= nem_keep.size()) continue;
+            const Layer& L = m->layers[(size_t) l];
+            nem_keep[(size_t) l].assign((size_t) L.nem_n_expert, 0);
+            for (int32_t e : ids) if (e >= 0 && e < L.nem_n_expert) nem_keep[(size_t) l][(size_t) e] = 1;
+        }
+        std::fclose(f);
+    }
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
@@ -2271,7 +2295,13 @@ struct Engine {
         CK(cudaMemcpyAsync(pb.data(), L.exp_probs_b, (size_t) ne * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
         std::vector<float> probs((size_t) ne), sel((size_t) ne);
-        for (int e = 0; e < ne; ++e) { probs[e] = 1.0f / (1.0f + expf(-lg[e])); sel[e] = probs[e] + pb[e]; }
+        if (!nem_keep_loaded) nem_keep_load();
+        const std::vector<uint8_t>* keep = (size_t) l < nem_keep.size() ? &nem_keep[(size_t) l] : nullptr;
+        for (int e = 0; e < ne; ++e) {
+            probs[e] = 1.0f / (1.0f + expf(-lg[e]));
+            sel[e] = probs[e] + pb[e];
+            if (keep != nullptr && !keep->empty() && !(*keep)[(size_t) e]) sel[e] = -1e30f;   // the prune simulation
+        }
         std::vector<int> ids((size_t) Kp);
         std::vector<float> wts((size_t) Kp);
         for (int k = 0; k < Kp; ++k) {
@@ -2291,6 +2321,19 @@ struct Engine {
         }
         if (m->nem_weights_scale != 0.0f && m->nem_weights_scale != 1.0f)
             for (int k = 0; k < Kp; ++k) wts[(size_t) k] *= m->nem_weights_scale;
+        // the routing probe (measurement): STRATA_Q36_NEM_ROUTE=<file> appends this block's chosen experts per token,
+        // as [layer i32][top-k i32][ids i32 x k][weights f32 x k] - the input a prune map is built from
+        if (const char* rp = std::getenv("STRATA_Q36_NEM_ROUTE")) {
+            static FILE* rf = std::fopen(rp, "ab");
+            if (rf) {
+                const int32_t l32 = (int32_t) l, k32 = Kp;
+                std::fwrite(&l32, 4, 1, rf);
+                std::fwrite(&k32, 4, 1, rf);
+                std::fwrite(ids.data(), 4, (size_t) Kp, rf);
+                std::fwrite(wts.data(), 4, (size_t) Kp, rf);
+                std::fflush(rf);
+            }
+        }
         // the experts on the latent, from the resident cache (gathering only the misses): up -> relu^2 -> down -> weight
         quant(h, N, 1, q8);
         mmq(L.latent_down, q8, nem_lat, 1);
