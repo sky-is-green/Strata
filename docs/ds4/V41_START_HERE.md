@@ -1,7 +1,7 @@
 # Strata-DSV4.1 — START HERE
 
 **A new session reads THIS file and nothing else before starting work.**  Everything below is current and measured.
-Open the long files only for a specific question (see "Where the details live").  Last updated 2026-10-13 evening (session 6: DSpark D1 in the engine DONE; D2 designed, not coded).
+Open the long files only for a specific question (see "Where the details live").  Last updated 2026-10-27 (Hive single-card tuning; see §2b).
 
 ## 1. What this is
 Our own engine (`tools/v41/engine/`) running **DeepSeek-V4.1-Flash** (40 layers x 384 routed experts, top-6, Engram,
@@ -25,6 +25,77 @@ Q3_K = 2.25 bpw; dense Q8_0) on **one RTX 4090 24 GB + Ryzen 7 5700X + 90 GB DDR
 | Our hidden states vs teacher at layers 37-39 (exact routing, 639 tokens) | cosine **0.876-0.879** (large drift) |
 | DSpark in the engine | **IMPLEMENTED and the `--serve` default** (`STRATA_SERVE_DSPARK`, sidecar Q2_K, depth 4, KEEP 64, conf 0.6): draft+verify passes with exact speculative sampling.  In live traffic 2.1-3.3 tokens/pass (e.g. "DSpark 88 passes, 2.90 tokens/pass"); the 4.27/pass figure above is the offline harness at depth 4 |
 | Vision in the engine | **NOT implemented** (weights exported in the sidecar only) |
+
+## 2b. Hive single-card 30 GiB tuning (2026-10-27)
+
+This box is the single-card baseline: one RX 7900 XT 20 GB (the spare card),
+Ryzen 7 7800X3D, 31.7 GiB RAM, `--arena-gib 4`, `--prompt-batch 8192`, the
+152 GB V41-GSQ on the P310, and the two Engram layers.  The deployed engine is
+the durable `ds41-engine.service` (hive-engine, read-only model/Engram bind
+mounts, port 8150); the Hive deployment notes are in
+`hivebench/docs/AI-USER.md`.
+
+**Use the exact batch path for every prompt: `STRATA_SERVE_STEP_MAX=0`.**
+With a 4 GiB arena the exact pass path is only ~2.3 tok/s (the 75 GiB-arena
+box sees 6-7), so the pass/batch crossover moves from ~110 tokens to ~40.
+Measured on fixed probe prompts and a fixed 6.1k prompt:
+
+| probe | old (batch 8192, STEP_MAX 768) | batch 512 | batch 1024 | final wave 16/16 |
+|---|---:|---:|---:|---:|
+| 73-token prompt | 35 s | 18.9 s | 18.0 s | 18.0 s |
+| 341-token turn | 129 s | 24.5 s | 24.3 s | 24.1 s |
+| 648-token turn | 256 s | 36.7 s | **25.0 s** | **23.3 s** |
+| 6,110-token prefill | 52.9 s | 55.5 s | 55.4 s | **51.7 s (126.5 tok/s)** |
+| 6,110-token decode | 12.3 tok/s | 13.8 tok/s | 13.2 tok/s | **16.2 tok/s** |
+| 16-token follow-up | - | 8.2 s | - | **7.6 s** |
+
+The original `--prompt-batch 1` prefill was 292 s (19.6 tok/s); the 8192
+layer-major batch is 53-55 s (113-118 tok/s), a 5.5x gain.  The second-pass
+wave reader (`STRATA_WAVE_THREADS=16`, `STRATA_WAVE_PARTS=16`) gives
+120.8 / 121.3 / 121.2 tok/s for 16/8, 16/16 and 32/16; the final confirmation
+was **126.5 tok/s**.  The 6.1k prefill is expert-read-bound (dense ~9.8 s,
+experts ~41.5 s), so the chunk setting does not move it; the chunk only helps
+the 513-1024-token turns.
+
+**`--prefill-chunk 1024` is the maximum safe chunk on the 20 GB card.**
+`2048` returns 503 on the 6.1k prompt; `4096` fails a 17.5 GiB dense-graph
+allocation.  `1024` cuts the 648-token turn from 36.7 s to 25.0 s because the
+648-token batch is one dense/expert chunk instead of two, so the second expert
+stream is not repeated.  The 1024 arm's long 128-token and fixed code outputs
+differ slightly from 512 (the fixed JSON and tool outputs are identical, and
+the fixed code sample is better), which is why the automatic hash-gated sweep
+left 512; 1024 is the deliberate final choice for Hive's 513-1024-token tool
+results.
+
+**D3 prefetch is neutral:** `STRATA_D3_PF=2` gave 119.4 vs 118.5 tok/s, and
+`STRATA_D3_PF=0` gave 118.1 / 15.5 tok/s; all inside the run spread.  Leave it
+at 1.
+**`--pf-b 1.43` is a regression here:** 99.3 tok/s prefill and 11.2 tok/s
+decode, versus 117.8 / 16.0 at `--pf-b 0`; keep 0.
+**`STEP_MAX=20` + `PASS_M=64`** does help the 16-token follow-up (6.9 s vs
+8.2 s), but the same arm's 128-token decode fell to 12.4 tok/s; the pass/batch
+crossover remains ~10-16 tokens, so `STEP_MAX=0` stays.
+**DSpark is not usable on this build:** every request returns
+`prefill failed: DSpark step: DSpark step: k out of range` (the sidecar/keep
+path initializes, but the step fails), so `STRATA_SERVE_DSPARK` is unset.
+The single-card DSpark note in `V41_AMD_SPLIT.md` (7.17 vs 10.14 tok/s) also
+argues against it here, and the community reports the same pattern.
+
+**Live Hive turn on the final config:** 5,734 prompt tokens in 67 s
+(85.6 tok/s), 128 thinking tokens at 17.6 tok/s, tool call/result
+(`DS41_HIVE_OK`), then a 5,879-token follow-up that reused the parked prefix
+in 5 s and answered 139 tokens at 15.1 tok/s.  The Hive prompt is slower than
+the direct repeated code-review (85.6 vs 121-127 tok/s) because its
+tool/system content routes a wider expert set; that 67 s is the remaining
+prefill wall.  The direct 6.1k is already at the 4 GiB-arena/file-tier limit;
+the 230 tok/s reference needs 128 GiB RAM and a 60-75 GiB arena.
+
+Final deployed config: `--prefill-chunk 1024`, `STRATA_SERVE_STEP_MAX=0`,
+`--prompt-batch 8192`, `--arena-gib 4`, `--pf-b 0`,
+`STRATA_PRESTAGE_GIB=1.5`, `STRATA_WAVE_THREADS=16`,
+`STRATA_WAVE_PARTS=16`, `STRATA_D3_PF=1`, no DSpark.  Backups:
+`/etc/hive-engine/ds41.json.pre-tune2` and
+`/etc/hive-engine/ds41.json.pre-chunk1024`.
 
 ## 3. Per-token decode budget (37.5 ms; `STRATA_DEC_PROF=1` phase timer + nsys node trace)
 - `attn_router` **17.8 ms** = the dense CUDA graph per layer (15.2) + router graph (1.1) + readback.  Inside: dense
