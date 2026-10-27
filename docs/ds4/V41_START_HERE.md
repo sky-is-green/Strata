@@ -81,21 +81,25 @@ path initializes, but the step fails), so `STRATA_SERVE_DSPARK` is unset.
 The single-card DSpark note in `V41_AMD_SPLIT.md` (7.17 vs 10.14 tok/s) also
 argues against it here, and the community reports the same pattern.
 
-**Live Hive turn on the final config:** 5,734 prompt tokens in 67 s
-(85.6 tok/s), 128 thinking tokens at 17.6 tok/s, tool call/result
-(`DS41_HIVE_OK`), then a 5,879-token follow-up that reused the parked prefix
-in 5 s and answered 139 tokens at 15.1 tok/s.  The Hive prompt is slower than
-the direct repeated code-review (85.6 vs 121-127 tok/s) because its
-tool/system content routes a wider expert set; that 67 s is the remaining
-prefill wall.  The direct 6.1k is already at the 4 GiB-arena/file-tier limit;
-the 230 tok/s reference needs 128 GiB RAM and a 60-75 GiB arena.
+**Live Hive turn, before and after the prompt trim:** before, 5,734 prompt
+tokens in 67 s (85.6 tok/s), 128 thinking at 17.6, tool call/result
+(`DS41_HIVE_OK`), then a 5,879-token follow-up reused in 5 s + 139 tokens at
+15.1 tok/s.  The trimmed Hive profile (10 unused tools removed; 25 -> 11;
+system 2,571 -> 1,204 chars) is 2,682 prompt tokens in 59 s prefill, 129
+thinking at 20.9, 68 s total; the follow-up is 2,828 tokens reused in 5 s +
+92 tokens at 17.8 tok/s.  The first turn is 77 -> 68 s.  The Hive prompt is
+still slower than the direct repeated code-review (2,682 tokens, 59 s)
+because its tool/system content routes a wider expert set.  The direct 6.1k
+is already at the 4 GiB-arena/file-tier limit; the 230 tok/s reference needs
+128 GiB RAM and a 60-75 GiB arena.
 
 Final deployed config: `--prefill-chunk 1024`, `STRATA_SERVE_STEP_MAX=0`,
 `--prompt-batch 8192`, `--arena-gib 4`, `--pf-b 0`,
 `STRATA_PRESTAGE_GIB=1.5`, `STRATA_WAVE_THREADS=16`,
 `STRATA_WAVE_PARTS=16`, `STRATA_D3_PF=1`, no DSpark.  Backups:
-`/etc/hive-engine/ds41.json.pre-tune2` and
-`/etc/hive-engine/ds41.json.pre-chunk1024`.
+`/etc/hive-engine/ds41.json.pre-tune2`,
+`/etc/hive-engine/ds41.json.pre-chunk1024`, and
+`/srv/hive-ai/dsh/cordis.patch.yml.pre-trim`.
 
 ## 3. Per-token decode budget (37.5 ms; `STRATA_DEC_PROF=1` phase timer + nsys node trace)
 - `attn_router` **17.8 ms** = the dense CUDA graph per layer (15.2) + router graph (1.1) + readback.  Inside: dense
