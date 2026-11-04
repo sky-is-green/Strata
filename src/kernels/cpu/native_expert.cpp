@@ -176,6 +176,16 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
     // are known here, and their rows run on tq_cpu.hpp.
     const bool tq_g = tq_supported(gu_type), tq_d = tq_supported(d_type);
+    // A type id past this ggml build's table is not a type it can answer for: asking ggml_get_type_traits_cpu about it
+    // reads past the table (the trellis types 144-146 are handled above by tq_supported, not by ggml). A mismatched
+    // pack/native pair should stop here with the type named, not crash.
+    if ((!tq_g && (gu_type < 0 || gu_type >= (int) GGML_TYPE_COUNT)) ||
+        (!tq_d && (d_type < 0 || d_type >= (int) GGML_TYPE_COUNT))) {
+        const int bad = !tq_g && (gu_type < 0 || gu_type >= (int) GGML_TYPE_COUNT) ? gu_type : d_type;
+        err = "native experts: expert type " + std::to_string(bad) +
+              " is outside this ggml build's type table (GGML_TYPE_COUNT=" + std::to_string((int) GGML_TYPE_COUNT) + ")";
+        return false;
+    }
     const ggml_type_traits_cpu* tg = tq_g ? nullptr : traits(gu_type);
     const ggml_type_traits_cpu* td = tq_d ? nullptr : traits(d_type);
     if ((!tq_g && (tg == nullptr || tg->vec_dot == nullptr)) || (!tq_d && (td == nullptr || td->vec_dot == nullptr))) {
