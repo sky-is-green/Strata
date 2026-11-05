@@ -1,4 +1,4 @@
-// src/kernels/pq2_0_expert_parity.cpp - the Scion 35B's PQ2_0 (ggml type 142) expert path: the GPU kernels
+// src/kernels/pq2_0_expert_parity.cpp - the Scion 35B's Q2_0_g128 (formerly PQ2_0, ggml type 142) expert path: the GPU kernels
 // against a float reference built from the block decode, on real blobs from the release file.
 //
 //     build/pq2_0_expert_parity <35b.gguf> [layer] [experts]
@@ -48,7 +48,7 @@ int main(int argc, char** argv) {
     }
     if (!tg || !tu || !td) { std::fprintf(stderr, "pq2_0: layer %lld has no expert tensors\n", (long long) layer); return 2; }
     if (tg->type != 142 || tu->type != 142 || td->type != 142) {
-        std::fprintf(stderr, "pq2_0: experts are type %d/%d/%d, not PQ2_0/142\n", (int) tg->type, (int) tu->type, (int) td->type);
+        std::fprintf(stderr, "pq2_0: experts are type %d/%d/%d, not Q2_0_g128 (formerly PQ2_0)/142\n", (int) tg->type, (int) tu->type, (int) td->type);
         return 2;
     }
     const uint8_t* gsrc = gguf.tensor_data(*tg);

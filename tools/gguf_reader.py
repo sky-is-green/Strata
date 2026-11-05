@@ -24,9 +24,22 @@ GGML_TYPES: dict[int, str] = {
     21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS", 24: "I8", 25: "I16", 26: "I32", 27: "I64",
     28: "F64", 29: "IQ1_M", 30: "BF16", 31: "Q4_0_4_4", 32: "Q4_0_4_8", 33: "Q4_0_8_8",
     34: "TQ1_0", 35: "TQ2_0", 36: "IQ4_NL_4_4", 37: "IQ4_NL_4_8", 38: "IQ4_NL_8_8",
-    39: "MXFP4", 40: "NVFP4", 41: "Q4_0_8_8", 42: "Q2_0", 143: "PTQ1_0",
+    39: "MXFP4", 40: "NVFP4", 41: "Q4_0_8_8", 42: "Q2_0",
+    142: "Q2_0_g128", 143: "TQ1_0_g128",
     144: "Q3X32", 145: "Q2X32", 146: "Q4X160",
 }
+
+# The old Scion names remain valid aliases for tools and saved logs.  They are
+# NOT upstream TQ2_0/Q2_0: the g128 suffix is part of the format identity.
+TYPE_ALIASES: dict[str, str] = {
+    "PQ2_0": "Q2_0_g128",
+    "PTQ1_0": "TQ1_0_g128",
+}
+
+
+def canonical_type(name: str) -> str:
+    """The canonical display name for a legacy or current container name."""
+    return TYPE_ALIASES.get(name, name)
 
 # GGUF metadata value type ids
 GGUF_META = {
@@ -46,7 +59,10 @@ BLOCK_GEOMETRY: dict[str, tuple[int, int]] = {
     "IQ2_XXS": (256, 66), "IQ2_XS": (256, 74), "IQ3_XXS": (256, 98), "IQ1_S": (256, 50),
     "IQ4_NL": (32, 18), "IQ3_S": (256, 110), "IQ2_S": (256, 82), "IQ4_XS": (256, 136),
     "IQ1_M": (256, 56), "Q2_0": (64, 18), "MXFP4": (32, 17), "NVFP4": (64, 36),
-    "PTQ1_0": (128, 28), "Q3X32": (32, 14), "Q2X32": (32, 10), "Q4X160": (160, 82),
+    "Q2_0_g128": (128, 34), "TQ1_0_g128": (128, 28),
+    "Q3X32": (32, 14), "Q2X32": (32, 10), "Q4X160": (160, 82),
+    # Legacy aliases; use canonical_type() when a name comes from an old log.
+    "PQ2_0": (128, 34), "PTQ1_0": (128, 28),
 }
 
 
@@ -66,7 +82,7 @@ class TensorInfo:
         return n
 
     def expected_bytes(self) -> int | None:
-        geom = BLOCK_GEOMETRY.get(self.type_name)
+        geom = BLOCK_GEOMETRY.get(canonical_type(self.type_name))
         if geom is None:
             return None
         block_elems, block_bytes = geom

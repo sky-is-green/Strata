@@ -1,4 +1,4 @@
-// src/kernels/cpu/ptq1_0.cpp - Scion PTQ1_0 (type 143) expert rows on the CPU.
+// src/kernels/cpu/ptq1_0.cpp - TQ1_0_g128 (formerly PTQ1_0, type 143) expert rows on the CPU.
 // The decode is a 1:1 port of the fork's dequantize_row_ptq1_0 (ggml-quants.c),
 // which the scion packer's tests prove the inverse of; the dot is scalar and
 // ISA-independent on purpose (correctness first; SIMD/GPU kernels follow).
@@ -15,8 +15,8 @@
 namespace strata::kernels::cpu {
 namespace {
 
-constexpr int kQK = 128;   // values per PTQ1_0 block
-constexpr int kBB = 28;    // bytes per PTQ1_0 block
+constexpr int kQK = 128;   // values per TQ1_0_g128 block
+constexpr int kBB = 28;    // bytes per TQ1_0_g128 block
 constexpr int kQ8K = 256;  // values per Q8_K activation block
 
 // values 0..79 from qs[0..15]: element n*16 + m, trit n most significant

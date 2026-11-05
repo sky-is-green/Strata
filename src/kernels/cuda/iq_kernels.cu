@@ -1,5 +1,8 @@
 // src/kernels/cuda/iq_kernels.cu - see include/strata/kernels/iq_kernels.hpp.
 //
+// Scion container display names: TQ1_0_g128 (type 143, formerly PTQ1_0) and Q2_0_g128
+// (type 142, formerly PQ2_0).  The internal C symbols keep the legacy names.
+//
 // The dot products (vec_dot_*_q8_1), the dequantizers and the q8_1 quantizer are transcribed from llama.cpp
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at the commit in third_party/ggml/VERSION.txt;
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,

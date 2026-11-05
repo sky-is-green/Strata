@@ -121,6 +121,9 @@ GGML_TYPES = {
     23: "IQ4_XS", 24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64", 29: "IQ1_M",
     30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4",
     42: "Q2_0",  # ISTA-DASLab GSQ-RCO 2-bit (Strata, llama.cpp fork type)
+    # Scion g128 containers: TQ1_0's packing and Q2_0's codec at group 128.
+    43: "Q1_0_g128", 142: "Q2_0_g128", 143: "TQ1_0_g128",
+    144: "Q3X32", 145: "Q2X32", 146: "Q4X160",
 }
 
 

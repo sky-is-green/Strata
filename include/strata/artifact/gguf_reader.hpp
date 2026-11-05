@@ -116,11 +116,11 @@ inline const char* ggml_type_name(uint32_t t) {
     case 42:
         return "Q2_0";
     case 43:
-        return "Q1_0_g128";   // the Scion corrections' g128 2-bit container (34 B / 128), same block as PQ2_0
+        return "Q1_0_g128";   // the Scion corrections' g128 2-bit container (34 B / 128), same block as Q2_0_g128
     case 142:
-        return "PQ2_0";
+        return "Q2_0_g128";   // formerly PQ2_0: Q2_0's 2-bit codec at group 128 (34 B / 128)
     case 143:
-        return "PTQ1_0";
+        return "TQ1_0_g128";  // formerly PTQ1_0: TQ1_0's base-3 packing at group 128 (28 B / 128)
     case 144:
         return "Q3X32";
     case 145:
@@ -153,11 +153,11 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 128;
         bytes = 28;
         return true;
-    case 142:   // PQ2_0: Q2_0's 2-bit codec at group size 128 (the Scion 35B's experts)
+    case 142:   // Q2_0_g128 (formerly PQ2_0): Q2_0's 2-bit codec at group size 128 (the Scion 35B's experts)
         elems = 128;
         bytes = 34;
         return true;
-    case 43:    // Q1_0_g128: the Scion corrections' g128 2-bit container (the same 34-byte block as PQ2_0)
+    case 43:    // Q1_0_g128: the Scion corrections' g128 2-bit container (the same 34-byte block as Q2_0_g128)
         elems = 128;
         bytes = 34;
         return true;

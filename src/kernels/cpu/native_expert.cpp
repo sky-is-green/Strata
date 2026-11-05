@@ -51,16 +51,16 @@ bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     init_once();
     if (gu_type == 143 || d_type == 143) {
-        // Scion PTQ1_0 (ggml type 143): not in ggml's type table, so its
-        // geometry is defined here - 128-value blocks, 28 bytes (qs[24] staged
-        // base-3 trits, qh[2], fp16 d).  The activation is ggml Q8_K (256
-        // values); one activation block covers two weight blocks.
+        // TQ1_0_g128 (formerly PTQ1_0, ggml type 143): not in ggml's type
+        // table, so its geometry is defined here - 128-value blocks, 28 bytes
+        // (qs[24] staged base-3 trits, qh[2], fp16 d).  The activation is
+        // ggml Q8_K (256 values); one activation block covers two weight blocks.
         if (gu_type != 143 || d_type != 143) {
-            err = "native experts: PTQ1_0 must be the type of both gate/up and down";
+            err = "native experts: TQ1_0_g128 must be the type of both gate/up and down";
             return false;
         }
         if (n_embd % 128 != 0 || n_ff % 128 != 0) {
-            err = "native experts: expert geometry is not whole PTQ1_0 blocks";
+            err = "native experts: expert geometry is not whole TQ1_0_g128 blocks";
             return false;
         }
         f.gu_type = 143;
@@ -202,7 +202,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // size, no #152 rule).  Opt-in, STRATA_KQ256=1: measured no faster in the engine (a window's expert groups hold
     // ~1.4 tokens and the weights stay in L1 across ggml's per-token calls; 1.01-1.13x in native_expert_parity).
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0; }();
-    if (f.gu_type == 143) {   // Scion PTQ1_0: the dedicated CPU kernel (no ggml type behind it)
+    if (f.gu_type == 143) {   // TQ1_0_g128: the dedicated CPU kernel (no ggml type behind it)
         ptq1_0_gu_rows(blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
@@ -274,7 +274,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
     static const int mt_min = [] { const char* e = std::getenv("STRATA_IQ_MT_MIN"); return e ? std::atoi(e) : 2; }();
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
-    if (f.d_type == 143) {   // Scion PTQ1_0 down rows: the dedicated CPU kernel
+    if (f.d_type == 143) {   // TQ1_0_g128 down rows: the dedicated CPU kernel
         ptq1_0_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }

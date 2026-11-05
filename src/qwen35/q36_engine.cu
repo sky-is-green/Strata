@@ -2,6 +2,9 @@
 // NEW-MODELS-PLAN.md T1.  A driver of its own beside Flash-Next's (generate/verify/prefill stay untouched, so the
 // Flash-Next identity gate cannot move), built from Strata's kernels:
 //
+// Container display names: Q2_0_g128 (type 142, formerly PQ2_0) and Q1_0_g128 (type 43); the internal
+// symbols keep the legacy names.
+//
 //   * weights straight from the GGUF: dense Q8_0 / K-quant matrices in their blocks (native MMVQ), the 1-D tensors and
 //     the F32 projections (ssm_alpha/beta, the router, the shared-expert gate) as f32, the routed experts repacked at
 //     load into native expert blobs [gate | up | down] per (layer, expert) for `native_expert_grouped`;

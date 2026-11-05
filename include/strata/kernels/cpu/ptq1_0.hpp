@@ -1,4 +1,4 @@
-// src/kernels/cpu/ptq1_0.hpp - Scion PTQ1_0 (ggml type 143) expert rows on the CPU.
+// include/strata/kernels/cpu/ptq1_0.hpp - TQ1_0_g128 (formerly PTQ1_0, ggml type 143) expert rows on the CPU.
 //
 // Block: 128 values in 28 bytes - qs[24] (staged base-3 trits, 5/byte:
 // bytes 0..15 hold values n*16+m, bytes 16..23 hold 80+n*8+m), qh[2]

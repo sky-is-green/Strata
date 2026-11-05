@@ -1,4 +1,4 @@
-// Real-artifact PTQ1_0 expert rows, two paths:
+// Real-artifact TQ1_0_g128 (formerly PTQ1_0) expert rows, two paths:
 //
 //  (CPU) native_fmt -> native_gu_rows / native_down_rows against a float reference computed from the same GGUF
 //        bytes (trit decode * fp16 d, dotted with the dequantized Q8_K activation).  Validates the geometry
@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
     const auto* down = gguf.find("blk.0.ffn_down_exps.weight");
     if (!gate || !up || !down || gate->type != 143 || up->type != 143 || down->type != 143 ||
         gate->shape.size() != 3 || gate->shape[0] != 2560 || gate->shape[1] != 640) {
-        std::fprintf(stderr, "expected PTQ1_0 expert tensors [2560, 640, E]\n");
+        std::fprintf(stderr, "expected TQ1_0_g128 (formerly PTQ1_0) expert tensors [2560, 640, E]\n");
         return 2;
     }
     const int64_t H = (int64_t) gate->shape[0], F = (int64_t) gate->shape[1];
@@ -163,7 +163,7 @@ int main(int argc, char** argv) {
         max_d = std::max(max_d, (double) std::fabs(out[(size_t) (r - r0)] - want));
     }
 
-    std::printf("PTQ1_0 experts: gu max|err| %.3e, down max|err| %.3e %s\n", max_g, max_d,
+    std::printf("TQ1_0_g128 experts: gu max|err| %.3e, down max|err| %.3e %s\n", max_g, max_d,
                 (max_g <= 1e-3 && max_d <= 1e-3) ? "PASS" : "FAIL");
     int failures = (max_g <= 1e-3 && max_d <= 1e-3) ? 0 : 1;
 
@@ -359,6 +359,6 @@ int main(int argc, char** argv) {
     cudaFree(dstart); cudaFree(dn); cudaFree(ddst); cudaFree(dtok);
     cudaStreamDestroy(s);
 
-    std::printf("PTQ1_0 parity: %d failures\n", failures);
+    std::printf("TQ1_0_g128 parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }
