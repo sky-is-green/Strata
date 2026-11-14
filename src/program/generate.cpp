@@ -833,6 +833,11 @@ struct Options {
     /// Plan v0.3 P6: after every processed position, append the residual after the last layer (hc x n_embd
     /// floats, the MTP draft head's input) to this file.  Token path only.
     std::string dump_final_r;
+    /// The MTP probe records for a NATIVE pack: per VERIFIED position {pos, tok, hc x n_embd floats} - the
+    /// spec/verify windows hold the prompt's own rows (with --spec-oracle/--spec-follow they are the file's
+    /// tokens, teacher-forced), so this covers what --dump-final-r cannot reach (the per-token loop is dead
+    /// for native packs).  The fork-side drafter trains on the mixer output of these rows.
+    std::string dump_head_input;
     /// Plan v0.3 P6: speculative decoding with a verify window of this many tokens (the last accepted token and
     /// spec-1 drafts); 0 = plain decode.  `spec_oracle` drafts from a token file (the expected continuation, for
     /// the exactness test); `spec_corrupt` N > 0 replaces every Nth draft with a wrong token.
@@ -3483,6 +3488,7 @@ int main(int argc, char** argv) {
         else if (a == "--vram-segment-mib") o.vram_segment_mib = std::atoll(next("--vram-segment-mib"));
         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
+        else if (a == "--dump-head-input") o.dump_head_input = next("--dump-head-input");
         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
         else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
@@ -19269,7 +19275,8 @@ int main(int argc, char** argv) {
     bool kvg_started = false;   // the elastic K/V took this run's cells
     double prefill_batched_ms = 0;
     std::FILE* final_r = o.dump_final_r.empty() ? nullptr : std::fopen(o.dump_final_r.c_str(), "wb");
-    std::vector<float> final_r_host(final_r ? (size_t) (g.hc * g.n_embd) : 0);
+    std::FILE* head_in = o.dump_head_input.empty() ? nullptr : std::fopen(o.dump_head_input.c_str(), "wb");
+    std::vector<float> final_r_host(final_r || head_in ? (size_t) (g.hc * g.n_embd) : 0);
     std::vector<std::pair<int32_t, int32_t>> lent;     // (residency index, slot) lent to the prompt path
     const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
     if (o.prefill_chunk > 0 && n_prompt > 1) {
@@ -20298,6 +20305,20 @@ int main(int argc, char** argv) {
             }
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+            if (head_in != nullptr) {   // --dump-head-input: the verified rows are the prompt's own (teacher-forced
+                                        // by --spec-follow), so every row is on-trajectory probe data; the rows
+                                        // are the LM head's input (2560), the fork-side drafter's exact form
+                std::vector<float> hrow((size_t) g.n_embd);
+                for (int i = 0; i < T; ++i) {
+                    if (!ver.copy_head_input(i, hrow.data())) {
+                        std::fprintf(stderr, "strata generate: --dump-head-input: copy_head_input failed at row %d\n", i);
+                        return 1;
+                    }
+                    const int64_t posrec[2] = {p + i, (int64_t) outv[(size_t) i]};
+                    std::fwrite(posrec, sizeof posrec, 1, head_in);
+                    std::fwrite(hrow.data(), sizeof(float), hrow.size(), head_in);
+                }
+            }
             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
             if (first_window) {
                 first_window = false;

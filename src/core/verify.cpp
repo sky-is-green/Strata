@@ -5130,6 +5130,13 @@ bool Verifier::copy_logits(int t, float* host) const {
                       cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
+bool Verifier::copy_head_input(int t, float* host) const {
+    if (next_ != nullptr) return next_->copy_head_input(t, host);   // the head is on the last stage
+    if (head_mixed_ == nullptr || host == nullptr || t < 0) return false;
+    return cudaMemcpy(host, head_mixed_ + (size_t) t * (size_t) g_->n_embd, (size_t) g_->n_embd * sizeof(float),
+                      cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
 
 // ================================ PIPELINED WINDOWS (see verify.hpp) ================================
 //
