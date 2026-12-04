@@ -1,0 +1,58 @@
+{
+ "exe": "/home/penis/Desktop/work/strata/build-hip/strata",
+ "args": [
+  "--pack",
+  "/home/penis/models/scion-strata/pack-q6k",
+  "--native",
+  "/home/penis/models/scion-strata/Scion-FlashNext-176B-A6B-Q6K.gguf",
+  "--ple-gguf",
+  "/home/penis/models/scion-strata/Scion-FlashNext-176B-A6B-Q6K.gguf",
+  "--embd-gguf",
+  "/home/penis/models/scion-strata/scion-embd-bf16.gguf",
+  "--expert-profile",
+  "/home/penis/Desktop/work/strata/data/expert-profile.bin",
+  "--expert-cache",
+  "auto",
+  "--prefill",
+  "8192",
+  "--spec",
+  "4",
+  "--spec-min-p",
+  "0.5",
+  "--mtp",
+  "/home/penis/Desktop/work/strata-data/mtp/rt",
+  "--max-context",
+  "4096",
+  "--ple-io",
+  "direct",
+  "--mmap-experts",
+  "--vram-reserve-mib",
+  "3072",
+  "--pool-workers",
+  "15",
+  "--pcie-frac",
+  "0",
+  "--pipeline-windows",
+  "2"
+ ],
+ "cwd": "/home/penis/Desktop/work/strata",
+ "tokenizer": "/home/penis/models/scion-strata/pack-q6k/tokenizer",
+ "model_name": "scion-flashnext-176b-a6b-q6k",
+ "log": "/home/penis/Desktop/work/hivebench/logs/strata_q6k.engine.log",
+ "lib_dirs": [
+  "/opt/rocm/lib"
+ ],
+ "env": {
+  "STRATA_PREFILL_MMQ": "1",
+  "STRATA_PREFILL_RING": "96",
+  "STRATA_IO_THREADS": "32"
+ },
+ "port": 8081,
+ "backend": "hip",
+ "gpu": [
+  0,
+  1
+ ],
+ "gpus_asked": true,
+ "layer_split": "auto"
+}

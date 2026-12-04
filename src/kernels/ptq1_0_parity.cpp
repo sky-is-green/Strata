@@ -90,8 +90,8 @@ int main(int argc, char** argv) {
     const auto* up = gguf.find("blk.0.ffn_up_exps.weight");
     const auto* down = gguf.find("blk.0.ffn_down_exps.weight");
     if (!gate || !up || !down || gate->type != 143 || up->type != 143 || down->type != 143 ||
-        gate->shape.size() != 3 || gate->shape[0] != 2560 || gate->shape[1] != 640) {
-        std::fprintf(stderr, "expected PTQ1_0 expert tensors [2560, 640, E]\n");
+        gate->shape.size() != 3 || gate->shape[0] != 2048 || gate->shape[1] != 512) {
+        std::fprintf(stderr, "expected PTQ1_0 expert tensors [2048, 512, E]\n");
         return 2;
     }
     const int64_t H = (int64_t) gate->shape[0], F = (int64_t) gate->shape[1];
@@ -173,7 +173,7 @@ int main(int argc, char** argv) {
     // native_expert_scratch_bytes contract), so each stage is compared against exactly what the next kernel saw.
     constexpr int NT = 3;
     if (!sk::native_expert_supported(143, 143, H, F)) {
-        std::printf("GPU: native_expert_supported(143, 143, 2560, 640) is false\n");
+        std::printf("GPU: native_expert_supported(143, 143, 2048, 512) is false\n");
         return 1;
     }
     const sk::NativeExpertLayout L = sk::native_expert_layout(143, 143, H, F);
