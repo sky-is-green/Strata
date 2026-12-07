@@ -2109,8 +2109,8 @@ if(STRATA_NATIVE_EXPERTS)
   else()
     include(FetchContent)
     FetchContent_Declare(strata_llamacpp
-      GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git
-      GIT_TAG 3cf03257f219afbe7334045ff7c6a06ac68c627d
+      GIT_REPOSITORY https://github.com/sky-is-green/scion-llama.cpp.git
+      GIT_TAG 2430304a0da859d6a75c10543180777666332487
       GIT_SHALLOW FALSE)
     FetchContent_GetProperties(strata_llamacpp)
     if(NOT strata_llamacpp_POPULATED)
