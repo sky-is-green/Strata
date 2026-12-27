@@ -29,9 +29,11 @@ cd Strata
 ```
 
 Verified from a clean clone on one RX 7900 XT (gfx1100, ROCm): fresh `.venv`,
-from-source `q4_facet` build, Hugging Face downloads (12.85 GB body + 10.56 GB
-table + 0.147 GB loop), preparation, and server start with stock and loop T=2
-requests. The complete small setup used 36 GB of disk including the build.
+from-source `q4_facet` and CPU `strata-vision` builds, Hugging Face downloads
+(12.85 GB body + 10.56 GB table + 0.147 GB loop + 0.90 GB mmproj),
+preparation, server start with stock and loop T=2 requests, and an image
+request (512x512 red square answered `red`). The complete small setup used
+about 37 GB of disk including both builds.
 
 `strata-setup` builds `q4_facet` for the detected gfx target and (by default)
 the CPU picture reader `strata-vision`, downloads the chosen body, the 10.56 GB
