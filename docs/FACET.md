@@ -15,7 +15,8 @@ Requirements: Linux x86-64 with AMD ROCm (`hipconfig`, `rocminfo`), Python
 3.10+ with `venv`, CMake, Ninja, curl, and about **40 GB free disk** for the
 small point (~45 GB for quality, including the engine build and prepared
 files). No prebuilt engine, virtualenv, or model files are required: the first
-run creates `.venv`, builds `q4_facet`, and downloads the weights.
+run creates `.venv`, builds `q4_facet` and the CPU picture reader, and
+downloads the weights.
 
 From this branch's checkout on Linux with AMD ROCm:
 
@@ -32,20 +33,27 @@ from-source `q4_facet` build, Hugging Face downloads (12.85 GB body + 10.56 GB
 table + 0.147 GB loop), preparation, and server start with stock and loop T=2
 requests. The complete small setup used 36 GB of disk including the build.
 
-`strata-setup` builds `q4_facet` for the detected gfx target, downloads the
-chosen body and the 10.56 GB PLE table, writes the 40-layer trunk view and
-native pack, packs the in-file MTP block, writes a run config and starts
+`strata-setup` builds `q4_facet` for the detected gfx target and (by default)
+the CPU picture reader `strata-vision`, downloads the chosen body, the 10.56 GB
+PLE table and the 0.90 GB F16 mmproj, writes the 40-layer trunk view and native
+pack, packs the in-file MTP block, writes a run config and starts
 `terminal/serve/server.py` on `http://127.0.0.1:8080` (OpenAI and Anthropic
 compatible APIs). Re-running it skips finished steps and starts the server
 again; `--no-start` prepares only.
 
 Common options: `--context N` (default 32768), `--port N` (default 8080),
 `--models-dir DIR` (use files you already downloaded), `--draft-vocab en|cjk`
-(default `en`), `--engine PATH` (reuse a `q4_facet` binary), `--no-loop`.
+(default `en`), `--engine PATH` (reuse a `q4_facet` binary), `--no-loop`,
+`--vision cpu|off` (default `cpu`), `--vision-tokens N` (default 300).
 
-The setup is text-only. The F16 mmproj/vision path stays on the
+Vision reads the released `Facet-Qwen4-35B-A4B-mmproj-F16.gguf` through
+`strata-vision` on the CPU (no VRAM cost) and is enabled with a bare `--vision`
+engine switch plus the config's `"vision"` section (`exe`, `mmproj`, `model`,
+`gpu: false`, `max_tokens`). `--vision off` skips the mmproj download and the
+reader build. Full Vision150 has not been re-run on Strata; the Vision150
+table in the model card remains the
 [Loom v1.0.1](https://github.com/sky-is-green/loom-llama.cpp/releases/tag/loom-v1.0.1)
-backup runtime.
+backup measurement.
 
 ## Measured on one RX 7900 XT 20 GB (gfx1100, ROCm)
 
@@ -103,6 +111,10 @@ Useful runtime facts:
   coda 28..39). With `--loop`, `loop_direct_t1` routes non-thinking requests
   to stock single-pass; thinking requests default to T=2 and can send
   per-request `loop_passes` 1 or 2.
+- Vision smoke test (CPU `strata-vision` reader, released F16 mmproj): a
+  512x512 red square sent through `/v1/chat/completions` as an `image_url`
+  data URL answered `red` (292 prompt tokens, 2 completion tokens).
+  `--vision-tokens` controls the per-picture token cap.
 
 ## Full model card
 

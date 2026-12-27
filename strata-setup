@@ -2,12 +2,13 @@
 # strata-setup - one-shot setup and start for Facet-Qwen4-35B-A4B on Strata.
 #
 # Builds the q4_facet engine (Linux, AMD ROCm/HIP), downloads the released
-# Facet small or quality body plus its Q4_0_G128 PLE table, prepares the native
-# pack and MTP runtime, writes a run config, and starts the local server.
-# Re-running the script skips steps that are already done.
+# Facet small or quality body, its Q4_0_G128 PLE table and picture reader,
+# prepares the native pack and MTP runtime, writes a run config, and starts the
+# local server. Re-running the script skips steps that are already done.
 #
-# Tested on one RX 7900 XT (gfx1100) with ROCm. The loop adapter is optional;
-# text only (vision stays on the Loom/llama.cpp backup path).
+# Tested on one RX 7900 XT (gfx1100) with ROCm. The loop adapter is optional
+# (--loop); vision uses the CPU strata-vision reader by default (--vision off
+# disables it).
 
 set -euo pipefail
 
@@ -18,6 +19,8 @@ MODELS_DIR=""
 CTX="32768"
 PORT="8080"
 LOOP="off"
+VISION="cpu"
+VISION_TOKENS="300"
 DRAFT_VOCAB="en"
 ENGINE=""
 BUILD_DIR="$ROOT/build-q4facet"
@@ -30,6 +33,8 @@ LOOP_BYTES="147355424"
 TABLE_NAME="Facet-Qwen4-35B-A4B-table-PLE.gguf"
 TABLE_BYTES="10560237440"
 LOOP_NAME="Qwen4-35B-A3B-Loop.safetensors"
+MMPROJ_NAME="Facet-Qwen4-35B-A4B-mmproj-F16.gguf"
+MMPROJ_BYTES="899283072"
 
 say()  { printf '[strata-setup] %s\n' "$*"; }
 warn() { printf '[strata-setup] warning: %s\n' "$*" >&2; }
@@ -51,6 +56,9 @@ Options:
   --port N               Server port (default: 8080)
   --loop                 Load the Qwen4-35B-A3B-Loop adapter (T=2, thinking)
   --no-loop              Run stock single-pass (default)
+  --vision cpu|off       Picture reader (default: cpu, builds strata-vision;
+                         off skips the 0.9 GB mmproj and disables images)
+  --vision-tokens N      Max tokens per picture (default: 300)
   --draft-vocab en|cjk   MTP draft vocabulary (default: en; cjk is slower in English)
   --engine PATH          Use an existing q4_facet `strata` binary instead of building
   --build-dir DIR        CMake build folder (default: ./build-q4facet)
@@ -61,6 +69,7 @@ Options:
 Examples:
   ./strata-setup --size small
   ./strata-setup --size quality --context 65536 --loop
+  ./strata-setup --vision off          # text only
   ./strata-setup --no-start            # prepare only, then run again to start
 EOF
 }
@@ -74,6 +83,8 @@ while [ $# -gt 0 ]; do
     --port) [ $# -ge 2 ] || die "--port needs a value"; PORT="$2"; shift 2 ;;
     --loop) LOOP="on"; shift ;;
     --no-loop) LOOP="off"; shift ;;
+    --vision) [ $# -ge 2 ] || die "--vision needs a value"; VISION="$2"; shift 2 ;;
+    --vision-tokens) [ $# -ge 2 ] || die "--vision-tokens needs a value"; VISION_TOKENS="$2"; shift 2 ;;
     --draft-vocab) [ $# -ge 2 ] || die "--draft-vocab needs a value"; DRAFT_VOCAB="$2"; shift 2 ;;
     --engine) [ $# -ge 2 ] || die "--engine needs a value"; ENGINE="$2"; shift 2 ;;
     --build-dir) [ $# -ge 2 ] || die "--build-dir needs a value"; BUILD_DIR="$2"; shift 2 ;;
@@ -102,6 +113,15 @@ case "$DRAFT_VOCAB" in
   *) die "--draft-vocab must be en or cjk" ;;
 esac
 [ -f "$VOCAB_FILE" ] || die "draft vocabulary not found: $VOCAB_FILE"
+case "$VISION" in
+  cpu|on) VISION="cpu" ;;
+  off|no|none) VISION="off" ;;
+  gpu) die "--vision gpu is not enabled by strata-setup yet (use --vision cpu or --vision off)" ;;
+  *) die "--vision must be cpu or off" ;;
+esac
+case "$VISION_TOKENS" in
+  ''|*[!0-9]*) die "--vision-tokens must be a positive whole number" ;;
+esac
 
 DATA_DIR="$(mkdir -p "$DATA_DIR" && cd "$DATA_DIR" && pwd)"
 [ -n "$MODELS_DIR" ] || MODELS_DIR="$DATA_DIR/models"
@@ -110,6 +130,7 @@ MODELS_DIR="$(mkdir -p "$MODELS_DIR" && cd "$MODELS_DIR" && pwd)"
 BODY="$MODELS_DIR/$BODY_NAME"
 TABLE="$MODELS_DIR/$TABLE_NAME"
 LOOP_FILE="$MODELS_DIR/$LOOP_NAME"
+MMPROJ="$MODELS_DIR/$MMPROJ_NAME"
 PREP="$DATA_DIR/prepared/$SIZE"
 TRUNK="$PREP/${BODY_NAME%.gguf}-trunk40.gguf"
 PACK="$PREP/pack"
@@ -190,6 +211,9 @@ fetch "$HF_FACET/$TABLE_NAME" "$TABLE" "$TABLE_BYTES"
 if [ "$LOOP" = "on" ]; then
   fetch "$HF_LOOP" "$LOOP_FILE" "$LOOP_BYTES"
 fi
+if [ "$VISION" != "off" ]; then
+  fetch "$HF_FACET/$MMPROJ_NAME" "$MMPROJ" "$MMPROJ_BYTES"
+fi
 
 # ---- prepare the model for the q4_facet engine ----
 mkdir -p "$PREP"
@@ -225,12 +249,28 @@ if [ ! -f "$MTP_DIR/dense.bin" ]; then
   "$PY" "$ROOT/terminal/tools/qwen4_mtp_rt.py" --gguf "$BODY" --out "$MTP_DIR" --experts native
 fi
 
+# ---- picture reader ----
+VISION_EXE=""
+if [ "$VISION" != "off" ]; then
+  VISION_BUILD="${BUILD_DIR%/}-vision"
+  VISION_EXE="$VISION_BUILD/bin/strata-vision"
+  if [ ! -x "$VISION_EXE" ]; then
+    command -v cmake >/dev/null 2>&1 || die "cmake is required to build the picture reader"
+    command -v ninja >/dev/null 2>&1 || die "ninja is required to build the picture reader"
+    say "building the CPU picture reader (strata-vision)"
+    cmake -S "$ROOT/terminal/tools/vision" -B "$VISION_BUILD" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=OFF
+    cmake --build "$VISION_BUILD" --target strata-vision -j "$(nproc)"
+    [ -x "$VISION_EXE" ] || die "picture reader was not built: $VISION_EXE"
+  fi
+fi
+
 # ---- run config and start ----
 say "writing $CFG"
-"$PY" - "$CFG" "$ENGINE" "$PACK" "$TRUNK" "$TABLE" "$PROFILE" "$MTP_DIR" "$VOCAB_FILE" "$LOOP_FILE" "$LOOP" "$CTX" "$ROOT" "$SIZE" "$DATA_DIR" <<'PY'
+"$PY" - "$CFG" "$ENGINE" "$PACK" "$TRUNK" "$TABLE" "$PROFILE" "$MTP_DIR" "$VOCAB_FILE" "$LOOP_FILE" "$LOOP" "$CTX" "$ROOT" "$SIZE" "$DATA_DIR" "$VISION" "$VISION_EXE" "$MMPROJ" "$VISION_TOKENS" <<'PY'
 import json, sys
 (cfg_path, engine, pack, trunk, table, profile, mtp, vocab, loop_file, loop,
- ctx, root, size, data_dir) = sys.argv[1:]
+ ctx, root, size, data_dir, vision, vision_exe, mmproj, vision_tokens) = sys.argv[1:]
 args = [
     "--pack", pack,
     "--native", trunk,
@@ -262,12 +302,21 @@ cfg = {
 if loop == "on":
     cfg["args"] += ["--loop-adapter", loop_file, "--loop-passes", "2", "--loop-coda", "universal"]
     cfg["loop_direct_t1"] = True
+if vision != "off":
+    cfg["args"] += ["--vision"]
+    cfg["vision"] = {
+        "exe": vision_exe,
+        "mmproj": mmproj,
+        "model": trunk,
+        "gpu": False,
+        "max_tokens": int(vision_tokens),
+    }
 with open(cfg_path, "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2)
     f.write("\n")
 PY
 
-say "ready: Facet $SIZE, context $CTX, loop $LOOP"
+say "ready: Facet $SIZE, context $CTX, loop $LOOP, vision $VISION"
 say "API: http://127.0.0.1:$PORT/v1 (OpenAI), http://127.0.0.1:$PORT/v1/messages (Anthropic)"
 say "config: $CFG"
 if [ "$NO_START" = "1" ]; then
