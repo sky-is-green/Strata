@@ -48,13 +48,13 @@ endif()
 # RX 6700 XT with STRATA_RDNA23=1), and the compile-time-only 2048-wide reads (native_bf16.cu, verify_kernels.cu) ask it through their `fast` bits, so
 # every other AMD card runs the text a build without the macro ran (0.1.75.1).  Metal / SYCL / CPU-only q4_lite builds keep it off
 # (native_router.cu is CUDA/HIP-only: a Metal q4_lite build with the macro on failed to link, found by the final pass on 507f1b34b2).
-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
+if(NOT STRATA_GEOMETRY_FILE AND (STRATA_GEOMETRY STREQUAL "q4_lite" OR STRATA_GEOMETRY STREQUAL "q4_facet") AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
   add_compile_definitions(STRATA_Q4_OPT=1)
 endif()
 # SpecMoEOff++ PLE batch reads (PleTable::issue_batch_raw / collect_batch_raw, the 256-row stack path of PleReader::issue): the q4_lite shape only,
 # on every backend.  Every other build (Flash-Next, Hy4-Flash GGUF, Ling, Inkling ...) compiles ngram.cpp, ngram.hpp and ple_reader.cpp as they were
 # before (STRATA_Q4_PLE_BATCH_BUILD undefined: PleReader keeps its 64-row stack path).
-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+if(NOT STRATA_GEOMETRY_FILE AND (STRATA_GEOMETRY STREQUAL "q4_lite" OR STRATA_GEOMETRY STREQUAL "q4_facet"))
   add_compile_definitions(STRATA_Q4_PLE_BATCH_BUILD=1)
 endif()
 # Strix Halo (owner/gpu-strixhalo-q4): -DSTRATA_HALO_Q4_BUILD=ON lets q4_opt_enabled() ask the Strix Halo switch (include/strata/core/halo_q4.hpp) on a HIP q4_lite build
