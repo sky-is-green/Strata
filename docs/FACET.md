@@ -11,6 +11,12 @@ The model files are the unchanged Hugging Face release:
 
 ## Setup
 
+Requirements: Linux x86-64 with AMD ROCm (`hipconfig`, `rocminfo`), Python
+3.10+ with `venv`, CMake, Ninja, curl, and about **40 GB free disk** for the
+small point (~45 GB for quality, including the engine build and prepared
+files). No prebuilt engine, virtualenv, or model files are required: the first
+run creates `.venv`, builds `q4_facet`, and downloads the weights.
+
 From this branch's checkout on Linux with AMD ROCm:
 
 ```bash
@@ -20,6 +26,11 @@ cd Strata
 ./strata-setup --size quality      # 15.00 GB quality body
 ./strata-setup --loop              # optional T=2 loop adapter (thinking requests)
 ```
+
+Verified from a clean clone on one RX 7900 XT (gfx1100, ROCm): fresh `.venv`,
+from-source `q4_facet` build, Hugging Face downloads (12.85 GB body + 10.56 GB
+table + 0.147 GB loop), preparation, and server start with stock and loop T=2
+requests. The complete small setup used 36 GB of disk including the build.
 
 `strata-setup` builds `q4_facet` for the detected gfx target, downloads the
 chosen body and the 10.56 GB PLE table, writes the 40-layer trunk view and
@@ -36,7 +47,7 @@ The setup is text-only. The F16 mmproj/vision path stays on the
 [Loom v1.0.1](https://github.com/sky-is-green/loom-llama.cpp/releases/tag/loom-v1.0.1)
 backup runtime.
 
-## Measured on one RX 7900 XT (GPU1, 20 GB, gfx1100, ROCm)
+## Measured on one RX 7900 XT 20 GB (gfx1100, ROCm)
 
 The release Q4 PLE table was used. Speed runs used the fast RDNA3 config
 (`STRATA_RDNA23=1`), in-file MTP (`--spec 8`), English draft vocabulary,
