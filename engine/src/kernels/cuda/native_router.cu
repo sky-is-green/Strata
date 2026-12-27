@@ -304,14 +304,21 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 #ifdef STRATA_Q4_OPT
-void native_router_topk_logits(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream) {
-    if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 256 * 4) || !valid(ids, (size_t) n_tok * 8 * 4) ||
-        !valid(weights, (size_t) n_tok * 8 * 4))
-        throw std::invalid_argument("native_router_topk_logits: a stream and aligned [n,256] / [n,8] buffers");
-    route_topk_logits<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, n_tok < 8 ? n_tok : 8), 0, static_cast<cudaStream_t>(stream)>>>(
-        logits, ids, weights, n_tok);
+void native_router_topk_logits_k(const float* logits, int32_t* ids, float* weights, int n_tok, int k, void* stream) {
+    if (!stream || n_tok < 1 || (k != 8 && k != 12) || !valid(logits, (size_t) n_tok * 256 * 4) ||
+        !valid(ids, (size_t) n_tok * (size_t) k * 4) || !valid(weights, (size_t) n_tok * (size_t) k * 4))
+        throw std::invalid_argument("native_router_topk_logits: a stream and aligned [n,256] / [n,k] buffers (k 8 or 12)");
+    const dim3 grid((unsigned) ((n_tok + 7) / 8));
+    const dim3 block(32, (unsigned) (n_tok < 8 ? n_tok : 8));
+    if (k == 8)
+        route_topk_logits<256, 8><<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+    else
+        route_topk_logits<256, 12><<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+void native_router_topk_logits(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream) {
+    native_router_topk_logits_k(logits, ids, weights, n_tok, 8, stream);
 }
 #endif
 

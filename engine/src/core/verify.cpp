@@ -4846,7 +4846,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                              (long long) max_t_ * K, cs, m_plan_err_);
                         plan_fused = true;
                     } else {
-                        native_router_topk_logits(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                        native_router_topk_logits_k(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, (int) K, cs);
                     }
                 } else
 #endif

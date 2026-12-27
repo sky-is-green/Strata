@@ -230,6 +230,7 @@ struct WorkspaceEntryDev {
     float* norm_a_w = nullptr;   // [hc_dim]
     float* entry_a = nullptr;    // [entry_rank, 2 * hc_dim]
     float* entry_b = nullptr;    // [hc_dim, entry_rank]
+    float* entry_b_t = nullptr;  // [entry_rank, hc_dim] transposed for coalesced decode dot reads
     std::vector<float*> gs_eff;  // per extra pass [hc_dim] (already tanh-folded)
     std::vector<float*> gm_eff;  // per extra pass [hc_dim]
 };
@@ -238,6 +239,7 @@ struct CrossPassMixerStepDev {
     float* norm_w = nullptr;     // [hc_dim]
     float* mix_a = nullptr;      // [mixer_rank, hc_dim]
     float* mix_b = nullptr;      // [hc_dim, mixer_rank]
+    float* mix_b_t = nullptr;    // [mixer_rank, hc_dim] transposed for coalesced decode dot reads
     std::vector<float*> g_eff;   // per extra pass [hc_dim]
     std::vector<float*> dk_eff;  // per extra pass [hc_dim]
 };
@@ -493,16 +495,16 @@ __global__ void workspace_proj_a_kernel(const float* __restrict__ ns, const floa
 }
 
 // Project B and accumulate into y: y[t, o] += sum_r tmp[t, r] * b_eff[o, r]
+// b_t is b_eff transposed to [rank, out_dim] so adjacent output threads read adjacent addresses.
 // Launch: grid((out_dim + 255) / 256, n_tok), block(256)
-__global__ void lora_proj_b_add_kernel(const float* __restrict__ tmp, const float* __restrict__ b_eff,
+__global__ void lora_proj_b_add_kernel(const float* __restrict__ tmp, const float* __restrict__ b_t,
                                        float* __restrict__ y, int y_ld, int out_dim, int rank) {
     const int o = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (o >= out_dim) return;
     const float* tr = tmp + (size_t) t * (size_t) rank;
-    const float* br = b_eff + (size_t) o * (size_t) rank;
     float acc = 0.0f;
-    for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
+    for (int r = 0; r < rank; ++r) acc += tr[r] * b_t[(size_t) r * (size_t) out_dim + (size_t) o];
     y[(size_t) t * (size_t) y_ld + (size_t) o] += acc;
 }
 
@@ -513,7 +515,7 @@ __global__ void lora_proj_b_add_kernel(const float* __restrict__ tmp, const floa
 // Launch: grid((hc_dim + 255) / 256, n_tok), block(256)
 __global__ void workspace_combine_kernel(const float* __restrict__ anchor, const float* __restrict__ ns,
                                          const float* __restrict__ rms_a, const float* __restrict__ tmp,
-                                         const float* __restrict__ entry_b, const float* __restrict__ gs_eff,
+                                         const float* __restrict__ entry_b_t, const float* __restrict__ gs_eff,
                                          const float* __restrict__ gm_eff, float* __restrict__ R_out, int n_embd,
                                          int hc, int hc_dim, int rank) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -524,9 +526,8 @@ __global__ void workspace_combine_kernel(const float* __restrict__ anchor, const
     const float a = anchor[idx];
     const float s_hat = ns[idx] * rms_a[(size_t) t * (size_t) hc + (size_t) c];
     const float* tr = tmp + (size_t) t * (size_t) rank;
-    const float* br = entry_b + (size_t) j * (size_t) rank;
     float delta = 0.0f;
-    for (int r = 0; r < rank; ++r) delta += tr[r] * br[r];
+    for (int r = 0; r < rank; ++r) delta += tr[r] * entry_b_t[(size_t) r * (size_t) hc_dim + (size_t) j];
     R_out[idx] = a + gs_eff[j] * (s_hat - a) + gm_eff[j] * delta;
 }
 
@@ -535,7 +536,7 @@ __global__ void workspace_combine_kernel(const float* __restrict__ anchor, const
 //   R_out[t, j] = x[t, j] + dk_eff[j] * x[t, j] + g_eff[j] * delta
 // Launch: grid((hc_dim + 255) / 256, n_tok), block(256)
 __global__ void mixer_combine_kernel(const float* __restrict__ x, const float* __restrict__ tmp,
-                                     const float* __restrict__ mix_b, const float* __restrict__ g_eff,
+                                     const float* __restrict__ mix_b_t, const float* __restrict__ g_eff,
                                      const float* __restrict__ dk_eff, float* __restrict__ R_out, int hc_dim,
                                      int rank) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -544,9 +545,8 @@ __global__ void mixer_combine_kernel(const float* __restrict__ x, const float* _
     const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
     const float xv = x[idx];
     const float* tr = tmp + (size_t) t * (size_t) rank;
-    const float* br = mix_b + (size_t) j * (size_t) rank;
     float delta = 0.0f;
-    for (int r = 0; r < rank; ++r) delta += tr[r] * br[r];
+    for (int r = 0; r < rank; ++r) delta += tr[r] * mix_b_t[(size_t) r * (size_t) hc_dim + (size_t) j];
     R_out[idx] = xv + dk_eff[j] * xv + g_eff[j] * delta;
 }
 
@@ -803,6 +803,14 @@ bool is_gdn_target(LoopTarget t) {
            t == LoopTarget::kGdnOut;
 }
 
+// [rows, cols] -> [cols, rows]: the decode kernels' coalesced access to B (row-major [out, rank]).
+std::vector<float> transpose_f32(const std::vector<float>& src, int rows, int cols) {
+    std::vector<float> out((size_t) rows * (size_t) cols);
+    for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < cols; ++c) out[(size_t) c * (size_t) rows + (size_t) r] = src[(size_t) r * (size_t) cols + (size_t) c];
+    return out;
+}
+
 bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTensor>& tensors,
                         const std::string& pfx, LoopTarget target, float lora_alpha, int p_idx, int rem_idx,
                         bool per_pass, int max_slot, LoopLoraPair& dst, std::string& err) {
@@ -876,6 +884,9 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
     if (!dst.a) return false;
     dst.b_eff = st.upload_f32(b_eff, err);
     if (!dst.b_eff) return false;
+    const std::vector<float> b_t = transpose_f32(b_eff, out_dim, rank);
+    dst.b_eff_t = st.upload_f32(b_t, err);
+    if (!dst.b_eff_t) return false;
     dst.in_dim = in_dim;
     dst.out_dim = out_dim;
     dst.rank = rank;
@@ -941,8 +952,9 @@ bool upload_dual_parts(LoopAdapterStore& st, const std::map<std::string, HostTen
         mx.norm_w = st.upload_f32(w1, err);
         mx.mix_a = st.upload_f32(ma->data, err);
         mx.mix_b = st.upload_f32(mb->data, err);
+        mx.mix_b_t = st.upload_f32(transpose_f32(mb->data, hc_dim, cfg.mixer_rank), err);
         float* g = st.upload_f32(gs, err);
-        if (!mx.norm_w || !mx.mix_a || !mx.mix_b || !g) return false;
+        if (!mx.norm_w || !mx.mix_a || !mx.mix_b || !mx.mix_b_t || !g) return false;
         mx.g_eff.assign((size_t) extra_p, g);
         mx.dk_eff.assign((size_t) extra_p, st.d_zero);
     }
@@ -957,10 +969,13 @@ bool upload_dual_parts(LoopAdapterStore& st, const std::map<std::string, HostTen
         for (float& v : b_eff) v *= kLoraScale;
         dst.a = st.upload_f32(ta->data, err);
         dst.b_eff = st.upload_f32(b_eff, err);
-        if (!dst.a || !dst.b_eff) return false;
-        dst.rank = (int) ta->shape[0];
+        const int trank = (int) ta->shape[0];
+        const int tout = (int) tb->shape[0];
+        dst.b_eff_t = st.upload_f32(transpose_f32(b_eff, tout, trank), err);
+        if (!dst.a || !dst.b_eff || !dst.b_eff_t) return false;
+        dst.rank = trank;
         dst.in_dim = (int) ta->shape[1];
-        dst.out_dim = (int) tb->shape[0];
+        dst.out_dim = tout;
         ++total_hooks;
         max_in_dim = std::max(max_in_dim, dst.in_dim);
         return true;
@@ -1038,7 +1053,8 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         st.we.norm_a_w = st.upload_f32(na_w->data, err);
         st.we.entry_a = st.upload_f32(ea->data, err);
         st.we.entry_b = st.upload_f32(eb->data, err);
-        if (!st.we.norm_s_w || !st.we.norm_a_w || !st.we.entry_a || !st.we.entry_b) {
+        st.we.entry_b_t = st.upload_f32(transpose_f32(eb->data, (int) eb->shape[0], (int) eb->shape[1]), err);
+        if (!st.we.norm_s_w || !st.we.norm_a_w || !st.we.entry_a || !st.we.entry_b || !st.we.entry_b_t) {
             st.reset();
             return false;
         }
@@ -1096,7 +1112,8 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         mx.norm_w = st.upload_f32(nw->data, err);
         mx.mix_a = st.upload_f32(ma->data, err);
         mx.mix_b = st.upload_f32(mb->data, err);
-        if (!mx.norm_w || !mx.mix_a || !mx.mix_b) { st.reset(); return false; }
+        mx.mix_b_t = st.upload_f32(transpose_f32(mb->data, (int) cfg.hc_dim, (int) cfg.mixer_rank), err);
+        if (!mx.norm_w || !mx.mix_a || !mx.mix_b || !mx.mix_b_t) { st.reset(); return false; }
         mx.g_eff.resize((size_t) extra_p, nullptr);
         mx.dk_eff.resize((size_t) extra_p, nullptr);
         auto it_gp = tensors.find(pfx + "gamma_pass");
@@ -1622,7 +1639,7 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
             workspace_proj_a_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
                 st.d_ws_ns, st.d_ws_na, st.we.entry_a, st.d_lora_tmp, hc_dim, rank);
             workspace_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_lora_tmp, st.we.entry_b, st.we.gs_eff[(size_t) pass_idx],
+                a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_lora_tmp, st.we.entry_b_t, st.we.gs_eff[(size_t) pass_idx],
                 st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim, rank);
         }
     }
@@ -1665,7 +1682,7 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
                     st.d_ws_ns, hc_dim, mx.mix_a, st.d_lora_tmp, hc_dim, rank);
                 silu_inplace_kernel<<<(unsigned) ((nt * rank + 255) / 256), 256, 0, cs>>>(st.d_lora_tmp, nt * rank);
                 mixer_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                    x_ptr, st.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
+                    x_ptr, st.d_lora_tmp, mx.mix_b_t, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
                     hc_dim, rank);
             }
         }
@@ -1691,7 +1708,7 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
             lora_proj_a_f32_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
                 st.d_ws_ns, hc_dim, mx.mix_a, st.d_lora_tmp, hc_dim, rank);
             mixer_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                x_ptr, st.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
+                x_ptr, st.d_lora_tmp, mx.mix_b_t, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
                 hc_dim, rank);
         }
     }
@@ -1724,7 +1741,7 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
             lora_proj_a_f32_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
                                                                                              lp->in_dim, lp->rank);
             lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+                tmp, lp->b_eff_t, yp, y_ld, lp->out_dim, lp->rank);
         }
     }
 }
@@ -1759,7 +1776,7 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
             lora_proj_a_f16_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
                                                                                              lp->in_dim, lp->rank);
             lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+                tmp, lp->b_eff_t, yp, y_ld, lp->out_dim, lp->rank);
         }
     }
 }
@@ -1801,7 +1818,7 @@ void loop_lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass,
                         lp->rank, &one, yp, y_ld);
         else
             lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+                tmp, lp->b_eff_t, yp, y_ld, lp->out_dim, lp->rank);
     }
 }
 

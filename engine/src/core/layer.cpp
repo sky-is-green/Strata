@@ -457,7 +457,7 @@ if (native_router_enabled() && g.n_expert == 512 && k == 10) {
 }
 #ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite 256 x 8 router takes the native kernel too
 else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, k)) {
-    try { native_router_topk_logits(b.logits, b.ids, b.weights, 1, stream); }
+    try { native_router_topk_logits_k(b.logits, b.ids, b.weights, 1, (int) k, stream); }
     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
 }
 #endif
