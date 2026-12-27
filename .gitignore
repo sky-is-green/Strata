@@ -127,3 +127,6 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# Facet setup data (strata-setup)
+/facet-data/

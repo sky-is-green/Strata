@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# strata-setup - one-shot setup and start for Facet-Qwen4-35B-A4B on Strata.
+#
+# Builds the q4_facet engine (Linux, AMD ROCm/HIP), downloads the released
+# Facet small or quality body plus its Q4_0_G128 PLE table, prepares the native
+# pack and MTP runtime, writes a run config, and starts the local server.
+# Re-running the script skips steps that are already done.
+#
+# Tested on one RX 7900 XT (gfx1100) with ROCm. The loop adapter is optional;
+# text only (vision stays on the Loom/llama.cpp backup path).
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SIZE="small"
+DATA_DIR="$ROOT/facet-data"
+MODELS_DIR=""
+CTX="32768"
+PORT="8080"
+LOOP="off"
+DRAFT_VOCAB="en"
+ENGINE=""
+BUILD_DIR="$ROOT/build-q4facet"
+ARCH=""
+NO_START="0"
+
+HF_FACET="https://huggingface.co/SkyIsNotGreen/Facet-Qwen4-35B-A4B/resolve/main"
+HF_LOOP="https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-Loop.safetensors"
+LOOP_BYTES="147355424"
+TABLE_NAME="Facet-Qwen4-35B-A4B-table-PLE.gguf"
+TABLE_BYTES="10560237440"
+LOOP_NAME="Qwen4-35B-A3B-Loop.safetensors"
+
+say()  { printf '[strata-setup] %s\n' "$*"; }
+warn() { printf '[strata-setup] warning: %s\n' "$*" >&2; }
+die()  { printf '[strata-setup] error: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Usage: ./strata-setup [options]
+
+Facet-Qwen4-35B-A4B on Strata (Linux, AMD ROCm/HIP). First run builds the
+q4_facet engine, downloads the model files, prepares the pack and MTP
+runtime, then serves. Later runs skip finished steps and start the server.
+
+Options:
+  --size small|quality   Released point to run (default: small)
+  --data-dir DIR         Prepared files, downloads and config (default: ./facet-data)
+  --models-dir DIR       Folder holding the HF model files (default: <data-dir>/models)
+  --context N            Context length in tokens (default: 32768)
+  --port N               Server port (default: 8080)
+  --loop                 Load the Qwen4-35B-A3B-Loop adapter (T=2, thinking)
+  --no-loop              Run stock single-pass (default)
+  --draft-vocab en|cjk   MTP draft vocabulary (default: en; cjk is slower in English)
+  --engine PATH          Use an existing q4_facet `strata` binary instead of building
+  --build-dir DIR        CMake build folder (default: ./build-q4facet)
+  --arch GFX             HIP target (default: detected by rocminfo, else gfx1100)
+  --no-start             Install and prepare only; do not start the server
+  -h, --help             Show this help
+
+Examples:
+  ./strata-setup --size small
+  ./strata-setup --size quality --context 65536 --loop
+  ./strata-setup --no-start            # prepare only, then run again to start
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --size) [ $# -ge 2 ] || die "--size needs a value"; SIZE="$2"; shift 2 ;;
+    --data-dir) [ $# -ge 2 ] || die "--data-dir needs a value"; DATA_DIR="$2"; shift 2 ;;
+    --models-dir) [ $# -ge 2 ] || die "--models-dir needs a value"; MODELS_DIR="$2"; shift 2 ;;
+    --context) [ $# -ge 2 ] || die "--context needs a value"; CTX="$2"; shift 2 ;;
+    --port) [ $# -ge 2 ] || die "--port needs a value"; PORT="$2"; shift 2 ;;
+    --loop) LOOP="on"; shift ;;
+    --no-loop) LOOP="off"; shift ;;
+    --draft-vocab) [ $# -ge 2 ] || die "--draft-vocab needs a value"; DRAFT_VOCAB="$2"; shift 2 ;;
+    --engine) [ $# -ge 2 ] || die "--engine needs a value"; ENGINE="$2"; shift 2 ;;
+    --build-dir) [ $# -ge 2 ] || die "--build-dir needs a value"; BUILD_DIR="$2"; shift 2 ;;
+    --arch) [ $# -ge 2 ] || die "--arch needs a value"; ARCH="$2"; shift 2 ;;
+    --no-start) NO_START="1"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown option: $1 (try --help)" ;;
+  esac
+done
+
+[ "$(uname -s)" = "Linux" ] || die "this setup script is for Linux (AMD ROCm/HIP). On other systems use the Loom/llama.cpp backup."
+case "$SIZE" in
+  small)
+    BODY_NAME="Facet-Qwen4-35B-A4B-small-IQ2_XS-IQ2_S.gguf"
+    BODY_BYTES="12853803360"
+    ;;
+  quality)
+    BODY_NAME="Facet-Qwen4-35B-A4B-quality-IQ2_S-IQ3_XXS.gguf"
+    BODY_BYTES="15000906080"
+    ;;
+  *) die "--size must be small or quality" ;;
+esac
+case "$DRAFT_VOCAB" in
+  en) VOCAB_FILE="$ROOT/terminal/data/draft_vocab_en.bin" ;;
+  cjk) VOCAB_FILE="$ROOT/terminal/data/draft_vocab.bin" ;;
+  *) die "--draft-vocab must be en or cjk" ;;
+esac
+[ -f "$VOCAB_FILE" ] || die "draft vocabulary not found: $VOCAB_FILE"
+
+DATA_DIR="$(mkdir -p "$DATA_DIR" && cd "$DATA_DIR" && pwd)"
+[ -n "$MODELS_DIR" ] || MODELS_DIR="$DATA_DIR/models"
+MODELS_DIR="$(mkdir -p "$MODELS_DIR" && cd "$MODELS_DIR" && pwd)"
+
+BODY="$MODELS_DIR/$BODY_NAME"
+TABLE="$MODELS_DIR/$TABLE_NAME"
+LOOP_FILE="$MODELS_DIR/$LOOP_NAME"
+PREP="$DATA_DIR/prepared/$SIZE"
+TRUNK="$PREP/${BODY_NAME%.gguf}-trunk40.gguf"
+PACK="$PREP/pack"
+PROFILE="$PREP/expert-profile.bin"
+MTP_DIR="$PREP/mtp-rt-blk40"
+CFG="$DATA_DIR/strata-facet-$SIZE.json"
+
+# ---- Python environment (same packages as the Strata checkout) ----
+PY="$ROOT/.venv/bin/python"
+if [ ! -x "$PY" ]; then
+  say "creating .venv"
+  python3 -m venv "$ROOT/.venv"
+fi
+if ! "$PY" -c 'import numpy, jinja2, regex, yaml, tqdm, requests, PIL, psutil' >/dev/null 2>&1; then
+  say "installing Python packages"
+  "$PY" -m pip install --disable-pip-version-check -r "$ROOT/terminal/requirements.txt"
+fi
+
+# ---- engine ----
+if [ -n "$ENGINE" ]; then
+  [ -x "$ENGINE" ] || die "engine is not executable: $ENGINE"
+  ENGINE="$(cd "$(dirname "$ENGINE")" && pwd)/$(basename "$ENGINE")"
+elif [ -x "$BUILD_DIR/strata" ]; then
+  ENGINE="$BUILD_DIR/strata"
+  say "using engine $ENGINE"
+else
+  command -v cmake >/dev/null 2>&1 || die "cmake is required to build the q4_facet engine"
+  command -v ninja >/dev/null 2>&1 || die "ninja is required to build the q4_facet engine"
+  ROCM_PATH="${ROCM_PATH:-}"
+  if [ -z "$ROCM_PATH" ] && command -v hipconfig >/dev/null 2>&1; then
+    ROCM_PATH="$(hipconfig --path 2>/dev/null || true)"
+  fi
+  [ -n "$ROCM_PATH" ] || ROCM_PATH="/opt/rocm"
+  [ -d "$ROCM_PATH" ] || die "ROCm not found at $ROCM_PATH (set ROCM_PATH)"
+  HIPCXX="$ROCM_PATH/llvm/bin/clang++"
+  [ -x "$HIPCXX" ] || die "HIP compiler not found: $HIPCXX"
+  if [ -z "$ARCH" ]; then
+    ARCH="$(rocminfo 2>/dev/null | awk '$1 == "Name:" && $2 ~ /^gfx/ { print $2; exit }' || true)"
+    [ -n "$ARCH" ] || ARCH="gfx1100"
+  fi
+  say "building q4_facet engine for $ARCH in $BUILD_DIR (5-10 min the first time)"
+  cmake -S "$ROOT/engine" -B "$BUILD_DIR" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
+    -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF \
+    -DSTRATA_GEOMETRY=q4_facet -DSTRATA_Q4S=OFF \
+    -DCMAKE_HIP_COMPILER="$HIPCXX" -DCMAKE_HIP_ARCHITECTURES="$ARCH" \
+    -DCMAKE_PREFIX_PATH="$ROCM_PATH"
+  cmake --build "$BUILD_DIR" --target strata -j "$(nproc)"
+  ENGINE="$BUILD_DIR/strata"
+  [ -x "$ENGINE" ] || die "engine was not built: $ENGINE"
+fi
+
+# ---- downloads ----
+fetch() {
+  local url="$1" dst="$2" size="$3" name
+  name="$(basename "$dst")"
+  if [ -f "$dst" ]; then
+    local have; have="$(stat -Lc%s "$dst")"
+    [ "$have" = "$size" ] || die "$dst has $have bytes, expected $size (move or remove it and run again)"
+    say "have $name"
+    return 0
+  fi
+  command -v curl >/dev/null 2>&1 || die "curl is required to download $name"
+  say "downloading $name ($size bytes)"
+  local part="$dst.part"
+  if [ -f "$part" ]; then
+    local have; have="$(stat -Lc%s "$part")"
+    [ "$have" -le "$size" ] || rm -f "$part"
+  fi
+  curl -fL --retry 5 --retry-delay 3 -C - -o "$part" "$url"
+  local got; got="$(stat -Lc%s "$part" 2>/dev/null || echo 0)"
+  [ "$got" = "$size" ] || die "$name downloaded $got bytes, expected $size; run again to resume"
+  mv "$part" "$dst"
+}
+
+fetch "$HF_FACET/$BODY_NAME" "$BODY" "$BODY_BYTES"
+fetch "$HF_FACET/$TABLE_NAME" "$TABLE" "$TABLE_BYTES"
+if [ "$LOOP" = "on" ]; then
+  fetch "$HF_LOOP" "$LOOP_FILE" "$LOOP_BYTES"
+fi
+
+# ---- prepare the model for the q4_facet engine ----
+mkdir -p "$PREP"
+if [ ! -f "$TRUNK" ]; then
+  say "writing the 40-layer trunk view"
+  "$PY" "$ROOT/terminal/tools/qwen4_split_gguf.py" --gguf "$BODY" --out "$TRUNK"
+fi
+if [ ! -f "$PACK/native_experts.txt" ] || [ ! -f "$PACK/tokenizer/vocab.json" ]; then
+  say "building the pack"
+  rm -rf "$PACK"
+  "$PY" "$ROOT/terminal/tools/iq_pack.py" --gguf "$TRUNK" --out "$PACK" --compat-bf16
+fi
+if [ ! -f "$PROFILE" ]; then
+  say "writing the uniform 40x256 expert profile"
+  "$PY" - "$PROFILE" <<'PY'
+import struct, sys
+n_layer, n_expert = 40, 256
+ranked = [(l, e) for e in range(n_expert) for l in range(n_layer)]
+table = [[-1] * n_expert for _ in range(n_layer)]
+for slot, (l, e) in enumerate(ranked):
+    table[l][e] = slot
+with open(sys.argv[1], "wb") as f:
+    f.write(b"STRP" + struct.pack("<5I", 1, n_layer, n_expert, len(ranked), len(ranked)))
+    for l, e in ranked:
+        f.write(struct.pack("<HH", l, e))
+    for l in range(n_layer):
+        f.write(struct.pack("<%di" % n_expert, *table[l]))
+PY
+fi
+if [ ! -f "$MTP_DIR/dense.bin" ]; then
+  say "packing the in-file MTP draft layer"
+  rm -rf "$MTP_DIR"
+  "$PY" "$ROOT/terminal/tools/qwen4_mtp_rt.py" --gguf "$BODY" --out "$MTP_DIR" --experts native
+fi
+
+# ---- run config and start ----
+say "writing $CFG"
+"$PY" - "$CFG" "$ENGINE" "$PACK" "$TRUNK" "$TABLE" "$PROFILE" "$MTP_DIR" "$VOCAB_FILE" "$LOOP_FILE" "$LOOP" "$CTX" "$ROOT" "$SIZE" "$DATA_DIR" <<'PY'
+import json, sys
+(cfg_path, engine, pack, trunk, table, profile, mtp, vocab, loop_file, loop,
+ ctx, root, size, data_dir) = sys.argv[1:]
+args = [
+    "--pack", pack,
+    "--native", trunk,
+    "--native-dense-gguf", trunk,
+    "--ple-gguf", table,
+    "--expert-profile", profile,
+    "--expert-cache", "auto",
+    "--prefill", "4096",
+    "--max-context", ctx,
+    "--kv", "int8",
+    "--spec", "8",
+    "--vram-reserve-mib", "512",
+    "--mmap-experts",
+    "--ple-io", "direct",
+    "--conversation-cache-mib", "0",
+    "--mtp", mtp,
+    "--spec-min-p", "0.5",
+    "--mtp-draft-vocab", vocab,
+]
+cfg = {
+    "exe": engine,
+    "args": args,
+    "cwd": root,
+    "tokenizer": f"{pack}/tokenizer",
+    "model_name": f"facet-{size}",
+    "log": f"{data_dir}/server-facet-{size}.log",
+    "env": {"STRATA_RDNA23": "1"},
+}
+if loop == "on":
+    cfg["args"] += ["--loop-adapter", loop_file, "--loop-passes", "2", "--loop-coda", "universal"]
+    cfg["loop_direct_t1"] = True
+with open(cfg_path, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+PY
+
+say "ready: Facet $SIZE, context $CTX, loop $LOOP"
+say "API: http://127.0.0.1:$PORT/v1 (OpenAI), http://127.0.0.1:$PORT/v1/messages (Anthropic)"
+say "config: $CFG"
+if [ "$NO_START" = "1" ]; then
+  exit 0
+fi
+exec "$PY" "$ROOT/terminal/serve/server.py" --engine strata --config "$CFG" --port "$PORT"

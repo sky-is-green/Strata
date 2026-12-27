@@ -88,6 +88,8 @@ Starts on an 8 GiB graphics card with RAM or SSD overflow, and runs faster with 
 
 Every pack starts on a 6 GiB graphics card or a Mac with 16 GiB, and runs faster with more memory.
 
+**Facet-Qwen4-35B-A4B:** the released Facet IQ2/IQ3 top-12 package runs on the `strata-facet` branch; `./strata-setup` builds it and serves it on Linux ROCm/HIP. [Facet setup](docs/FACET.md) · [model card](https://huggingface.co/SkyIsNotGreen/Facet-Qwen4-35B-A4B)
+
 [Strata packs on Hugging Face](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
 
 </details>
