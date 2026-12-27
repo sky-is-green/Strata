@@ -48,8 +48,28 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     num("attention.key_length", key_length);
     num("attention.value_length", value_length);
     num("expert_count", g.n_expert);
+    if (family == strata::ModelFamily::Qwen35Moe || kCompiledGeometry.n_mtp_layers > 0)
+        num("nextn_predict_layers", g.n_mtp_layers);
     top_k = 10;
-    num("expert_used_count", top_k);
+    if (const strata::MetaValue* v = meta.get(p + "expert_used_count")) {
+        if (v->is_num()) {
+            top_k = (int64_t) v->u;
+        } else if (v->type == strata::MetaType::ARRAY && v->count > 0 && v->items.size() == v->count) {
+            // Constant per-layer list (Facet-Qwen4-35B-A4B: 12 for every block).  check_architecture/read_geometry
+            // already refused non-uniform lists; read the common value here.
+            const uint64_t blocks = (uint64_t) block_count;
+            const uint64_t trunk = blocks > (uint64_t) g.n_mtp_layers ? blocks - (uint64_t) g.n_mtp_layers : 0;
+            const strata::MetaValue& e0 = v->items[0];
+            bool same = (v->count == blocks || v->count == trunk) && e0.is_num() && e0.type != strata::MetaType::F32 &&
+                        e0.type != strata::MetaType::F64 && e0.type != strata::MetaType::BOOL && e0.u > 0;
+            for (uint64_t i = 1; same && i < v->count; ++i) {
+                const strata::MetaValue& e = v->items[(size_t) i];
+                same = e.is_num() && e.type != strata::MetaType::F32 && e.type != strata::MetaType::F64 &&
+                       e.type != strata::MetaType::BOOL && e.u == e0.u;
+            }
+            if (same) top_k = (int64_t) e0.u;
+        }
+    }
     g.n_expert_used = top_k;
     num("expert_feed_forward_length", g.n_ff);
     num("expert_shared_feed_forward_length", g.n_ff_shexp);
@@ -60,12 +80,7 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     num("ssm.inner_size", g.ssm_value_dim);
     num("full_attention_interval", g.qsa_interval);
     g.head_dim = key_length;
-    // An in-file MTP block is not a Qwen3.6-only thing: Qwen4-35B-A3B (`qwen4exp`, released 2026-12-03) carries
-    // its single MTP layer as blk.<block_count-1>, announced by the same key.  Flash-Next files do not carry the
-    // key, so n_mtp_layers stays 0 there.  Only a build whose compiled shape has an in-file MTP block (q4_lite) reads
-    // it for qwen4exp; every other shape keeps the code it had.
-    if (family == strata::ModelFamily::Qwen35Moe || kCompiledGeometry.n_mtp_layers > 0)
-        num("nextn_predict_layers", g.n_mtp_layers);
+    // (nextn_predict_layers was read above, before the per-layer expert_used_count list length is checked.)
     if (family == strata::ModelFamily::Qwen35Moe) {
         // #6522: Ollama/llama.cpp GGUFs may encode attention.head_count_kv (and head_count) as a per-layer array
         // (e.g. [0,0,0,2] x 10); resolve via the shared helper so we never fall back to entry 0 or defaults.

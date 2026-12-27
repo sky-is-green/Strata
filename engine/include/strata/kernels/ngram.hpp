@@ -56,13 +56,17 @@ inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;     // 170: 
 inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;             // 320: a BF16 row, two bytes a value
 inline constexpr int PLE_ROW_BYTES_NVFP4 = PLE_HEAD_DIM / 2 + PLE_HEAD_DIM / 16;   // 90: 80 B of E2M1 codes + 10 E4M3 block scales
 inline constexpr int PLE_ROW_BYTES_NGQ2 = PLE_HEAD_DIM / 4 + 2;           // 42 (34 at q4_lite): PLE_HEAD_DIM / 2 4-bit trellis symbols + a BF16 gain
+// Facet's PLE table (Q4_0_G128, GGUF type id 147): 128 values = an fp16 scale + 64 bytes of 4-bit codes.
+// 147 is also the id Strata names TQP5 for its trellis type; PLE has no trellis table, so the reader treats
+// a type-147 per_layer_token_embd row of 128 values as this format (registered only where PLE_HEAD_DIM == 128).
+inline constexpr int PLE_ROW_BYTES_Q4_0_G128 = 66;
 inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;             // the widest row any format in `ple_formats()` has
 
 /// THE FORMATS OF THE TABLE, ONE ROW EACH. A table type is one entry here (its GGUF type name, the bytes of one
 /// 160-value row, how to turn a row into floats) and nothing else: `PleTable::open`, `format()`, the reader's row size,
 /// the error string and the buffers' size all read this list, so a new format cannot be in one switch and missing from
 /// another. A row is always `PLE_HEAD_DIM` = 160 values = 5 blocks of 32 for the block formats.
-enum class PleFormat : uint8_t { IQ4_NL, Q5_0, F8_E4M3, Q5_1, Q8_0, Q4_0, BF16, NVFP4, NGQ2 };
+enum class PleFormat : uint8_t { IQ4_NL, Q5_0, F8_E4M3, Q5_1, Q8_0, Q4_0, BF16, NVFP4, NGQ2, Q4_0_G128 };
 
 struct PleFormatInfo {
     PleFormat id;

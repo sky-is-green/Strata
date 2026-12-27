@@ -6836,12 +6836,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                        ld_y);
                     pt.mark(kPfGdnOut, cs);
-#ifdef STRATA_WITH_LOOP
                     if (!kva_state_only) {   // KVA: the out projection feeds only the residual write and the MoE half
-#else
-                    if (!kva_state_only)   // KVA: the out projection feeds only the residual write and the MoE half
-#endif
-                    {
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y, gdn_y_bf16 ? m.y_h : nullptr)) return false;
                         if (!core::corr_apply(*m.wt, g, l, core::CorrSite::SsmOut, T, m.y, m.corr_x16, m.corr_t16, m.bo, m.cs, err)) return false;
 #ifdef STRATA_WITH_LOOP

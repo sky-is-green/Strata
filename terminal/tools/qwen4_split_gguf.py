@@ -166,6 +166,8 @@ def main() -> int:
             continue
         elif key in (p + "attention.compress_ratios", p + "attention.recurrent_layers"):
             val = list(val)[:trunk]
+        elif key == p + "expert_used_count" and isinstance(val, (list, tuple)):
+            val = list(val)[:trunk]          # Facet ships one count per block (including the MTP tail)
         w.add_key_value(key, val, vtype, subtype)
 
     for t in r.tensors:

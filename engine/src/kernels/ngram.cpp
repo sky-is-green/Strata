@@ -314,6 +314,20 @@ void dequant_fp8(const uint8_t* row, float scale, float* out160) { fp8_e4m3_dequ
 void dequant_bf16(const uint8_t* row, float, float* out160) { bf16_dequant_row(row, out160); }
 void dequant_nvfp4(const uint8_t* row, float scale, float* out160) { nvfp4_row_dequant(row, scale, out160); }
 void dequant_ngq2(const uint8_t* row, float, float* out160) { ngq2_row_dequant(row, out160); }
+// Facet's Q4_0_G128 row: d (fp16), then 64 bytes; low nibbles are values 0..63, high nibbles 64..127,
+// each (nibble - 8) * d (the Loom type-147 reader's order).  Only registered where PLE_HEAD_DIM == 128.
+void dequant_q4_0_g128(const uint8_t* row, float, float* out) {
+    if constexpr (PLE_HEAD_DIM == 128) {
+        const float d = fp16_to_fp32(read_u16(row));
+        for (int j = 0; j < 64; ++j) {
+            out[j] = (float) ((row[2 + j] & 15) - 8) * d;
+            out[64 + j] = (float) ((row[2 + j] >> 4) - 8) * d;
+        }
+    } else {
+        (void) row;
+        (void) out;
+    }
+}
 
 const PleFormatInfo kPleFormats[] = {
     {PleFormat::IQ4_NL, "IQ4_NL", "IQ4_NL", PLE_ROW_BYTES, false, dequant_iq4_nl},
@@ -333,8 +347,12 @@ const PleFormatInfo kPleFormats[] = {
     // NGQ2 (terminal/tools/ple_ngq2_pack.py): 42-byte rows, I8 bytes marked strata.ple.format = ngq2, with the codebook as a
     // second tensor strata.ple.codebook (F32 [2, 512]). The table is [42, rows] like NVFP4's.
     {PleFormat::NGQ2, "NGQ2", "I8", PLE_ROW_BYTES_NGQ2, false, dequant_ngq2},
+    // GGUF id 147: TensorInfo::type_name() is "TQP5" in Strata's type table (artifact/gguf_reader.hpp).
+    // Listed last; kPleFormatCount leaves it out on shapes whose PLE row is not 128 values (flash_next: 160).
+    {PleFormat::Q4_0_G128, "Q4_0_G128", "TQP5", PLE_ROW_BYTES_Q4_0_G128, false, dequant_q4_0_g128},
 };
-constexpr int kPleFormatCount = (int) (sizeof kPleFormats / sizeof kPleFormats[0]);
+constexpr int kPleFormatCountAll = (int) (sizeof kPleFormats / sizeof kPleFormats[0]);
+constexpr int kPleFormatCount = PLE_HEAD_DIM == 128 ? kPleFormatCountAll : kPleFormatCountAll - 1;
 }  // namespace
 
 const PleFormatInfo* ple_formats() { return kPleFormats; }

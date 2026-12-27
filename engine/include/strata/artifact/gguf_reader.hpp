@@ -974,7 +974,6 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         {"block_count", &core::ModelGeometry::n_layers, true},
         {"embedding_length", &core::ModelGeometry::n_embd, true},
         {"expert_count", &core::ModelGeometry::n_expert, true},
-        {"expert_used_count", &core::ModelGeometry::n_expert_used, true},
         {"attention.head_count", &core::ModelGeometry::n_head, true},
         {"attention.head_count_kv", &core::ModelGeometry::n_head_kv, true},
         {"full_attention_interval", &core::ModelGeometry::qsa_interval, false},
@@ -1014,6 +1013,39 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
                    std::to_string(g.n_layers);
         g.n_mtp_layers = n_mtp;
         g.n_layers -= n_mtp;
+    }
+
+    // expert_used_count is required.  It is normally a scalar; Facet-Qwen4-35B-A4B writes a constant per-layer
+    // list (12 for every block, including the in-file MTP tail).  The kernels compile one top-k (n_expert_used),
+    // so a list is accepted only when every entry agrees and it names each trunk layer (or every block with the tail).
+    {
+        const MetaValue* v = f.get(p + "expert_used_count");
+        if (!v) return "missing " + p + "expert_used_count";
+        auto read_k = [&](const MetaValue& e, int64_t& out) {
+            if (!e.is_num() || e.type == MetaType::F32 || e.type == MetaType::F64 || e.type == MetaType::BOOL) return false;
+            out = (int64_t) e.u;
+            return out > 0;
+        };
+        int64_t k = 0;
+        if (v->is_num()) {
+            if (!read_k(*v, k)) return p + "expert_used_count is not a positive integer";
+        } else if (v->type == MetaType::ARRAY) {
+            const uint64_t listed = kMtpTail ? (uint64_t) g.n_layers + (uint64_t) g.n_mtp_layers : (uint64_t) g.n_layers;
+            if ((v->count != (uint64_t) g.n_layers && v->count != listed) || v->items.size() != v->count)
+                return p + "expert_used_count must list one count for each of the " + std::to_string(g.n_layers) +
+                       (kMtpTail ? " layers (or the " + std::to_string(listed) + " blocks with an in-file MTP tail)"
+                                 : std::string(" layers"));
+            if (!read_k(v->items[0], k)) return p + "expert_used_count[0] is not a positive integer";
+            for (uint64_t i = 1; i < v->count; ++i) {
+                int64_t ki = 0;
+                if (!read_k(v->items[(size_t) i], ki)) return p + "expert_used_count[" + std::to_string(i) + "] is not a positive integer";
+                if (ki != k)
+                    return p + "expert_used_count is a per-layer list with more than one value; this build runs one top-k";
+            }
+        } else {
+            return p + "expert_used_count is not an integer or a list of integers";
+        }
+        g.n_expert_used = k;
     }
 
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
