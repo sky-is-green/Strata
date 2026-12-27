@@ -12,7 +12,7 @@
 // MIT licence, Copyright (c) 2023-2026 The ggml authors (licence text: engine/third_party/ggml/LICENSE). Derived: the block layouts of part 1 and the
 // codebooks of part 2 (iq2xxs_grid, iq2xs_grid, iq2s_grid, iq3xxs_grid, iq3s_grid, iq1s_grid, ksigns_iq2xs, kmask_iq2xs, kvalues_iq4nl and kvalues_fp4),
 // which are the GGUF formats as ggml/src/ggml-common.h defines them (about 1,490 of 1,910 lines). The generator, the surrounding
-// guards and the Strata-only layouts (Q2_0) are Copyright (c) 2026 Niko1221 and the Strata contributors, MIT.
+// guards and the Strata-only layouts (Q2_0, PTQ1_0) are Copyright (c) 2026 Niko1221 and the Strata contributors, MIT.
 
 // ============================================================================================================ part 1: block layouts
 #ifndef GGML_COMMON_DECL
@@ -113,6 +113,9 @@ typedef sycl::half2 ggml_half2;
 #define QI2_0 (QK2_0 / 32)
 #define QR2_0 1
 
+#define QI_PTQ1_0 (QK_PTQ1_0 / 32)
+#define QR_PTQ1_0 1
+
 #define QI4_0 (QK4_0 / (4 * QR4_0))
 #define QR4_0 2
 
@@ -205,6 +208,15 @@ typedef struct {
     uint8_t qs[QK2_0 / 4];
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == 18, "block_q2_0: 18 bytes per 64 values");
+
+// block_ptq1_0: Scion PTQ1_0 (type 143): ternary at group size 128, five / four trits per byte in base 3, one fp16 scale
+#define QK_PTQ1_0 128
+typedef struct {
+    uint8_t qs[(QK_PTQ1_0 - 4*QK_PTQ1_0/64)/5];
+    uint8_t qh[QK_PTQ1_0/64];
+    ggml_half d;
+} block_ptq1_0;
+static_assert(sizeof(block_ptq1_0) == 28, "block_ptq1_0: 28 bytes per 128 values");
 
 // block_q4_0: 4-bit values, one scale
 #define QK4_0 32

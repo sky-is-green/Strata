@@ -12,6 +12,7 @@
 #include "strata/kernels/cpu/kq_avx512.hpp"
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
+#include "strata/kernels/cpu/ptq1_0.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/row_prefetch.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
@@ -388,6 +389,38 @@ bool kq512_ok(int type, bool direct) {
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     init_once();
+    // Scion PTQ1_0 (ggml type 143): not in ggml's type table, so its geometry is defined here -
+    // 128-value blocks, 28 bytes (qs[24] staged base-3 trits, qh[2], fp16 d).  The activation is ggml
+    // Q8_K (256 values); one activation block covers two weight blocks.
+    if (gu_type == 143 || d_type == 143) {
+        if (gu_type != 143 || d_type != 143) {
+            err = "native experts: PTQ1_0 must be the type of both gate/up and down";
+            return false;
+        }
+        if (n_embd <= 0 || n_ff <= 0 || n_embd % 128 != 0 || n_ff % 128 != 0) {
+            err = "native experts: expert geometry is not whole PTQ1_0 blocks";
+            return false;
+        }
+        f = NativeFmt{};
+        f.gu_type = 143;
+        f.d_type = 143;
+        f.gu_act = kTQ8_K;
+        f.d_act = kTQ8_K;
+        f.n_embd = n_embd;
+        f.n_ff = n_ff;
+        f.gu_row = (size_t) (n_embd / 128) * 28;
+        f.d_row = (size_t) (n_ff / 128) * 28;
+        f.up_off = f.gu_row * (size_t) n_ff;
+        f.down_off = 2 * f.up_off;
+        f.bytes = f.down_off + f.d_row * (size_t) n_embd;
+        f.act_bytes = row_size_of(kTQ8_K, n_embd);
+        f.h_bytes = row_size_of(kTQ8_K, n_ff);
+        if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
+            err = "native experts: activation larger than the pool's buffers";
+            return false;
+        }
+        return true;
+    }
 #if defined(STRATA_HAVE_Q4S)
     // Q4S (.strata v1.1/v1.2 per-expert S_K + FWHT-128 float activations): synthetic type id kNativeTypeQ4s (150),
     // bypassing ggml type tables (like tq_supported). Per-expert codes and offsets live in Q4sBlobHeader; the rows are
@@ -421,6 +454,18 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
     // are known here, and their rows run on tq_cpu.hpp.
     const bool tq_g = tq_supported(gu_type), tq_d = tq_supported(d_type);
+#if !defined(STRATA_OWN_CPU_QUANT)
+    // A type id past this build's ggml table is not a type it can answer for: asking ggml_get_type_traits_cpu about it
+    // reads past the table (the trellis types 144-146 are handled by tq_supported, not by ggml). A mismatched pack/native
+    // pair should stop here with the type named, not crash.  (The own quant layer's traits() already range-checks.)
+    if ((!tq_g && (gu_type < 0 || gu_type >= (int) GGML_TYPE_COUNT)) ||
+        (!tq_d && (d_type < 0 || d_type >= (int) GGML_TYPE_COUNT))) {
+        const int bad = !tq_g && (gu_type < 0 || gu_type >= (int) GGML_TYPE_COUNT) ? gu_type : d_type;
+        err = "native experts: expert type " + std::to_string(bad) +
+              " is outside this build's type table (GGML_TYPE_COUNT=" + std::to_string((int) GGML_TYPE_COUNT) + ")";
+        return false;
+    }
+#endif
     const Tr tg = tq_g ? Tr{} : traits(gu_type);
     const Tr td = tq_d ? Tr{} : traits(d_type);
     if ((!tq_g && !tg.has_dot()) || (!tq_d && !td.has_dot())) {
@@ -771,6 +816,10 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // size, no #152 rule).  Opt-in, STRATA_KQ256=1: measured no faster in the engine (a window's expert groups hold
     // ~1.4 tokens and the weights stay in L1 across ggml's per-token calls; 1.01-1.13x in native_expert_parity).
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0; }();
+    if (f.gu_type == 143) {   // Scion PTQ1_0: the dedicated CPU kernel (no ggml type behind it)
+        ptq1_0_gu_rows(blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        return;
+    }
     // BW-4 (0.2.17): on an AVX-512 VNNI CPU the same rows in 512-bit lanes (kq_avx512.cpp): the integer part of a Q4_K block on vpdpbusd / vpdpwssd, the weights decoded once per row
     // for every token of the group.  Bit-exact against the per-token dot (kq512_ok checks that on first use, per build); STRATA_NO_KQ512=1 never takes them, STRATA_KQ512_MIN=N: from N tokens on (default 8 = the prompt share's jobs; 1 under STRATA_RDNA23=1 on Zen 5 full-width AVX-512 VNNI).
     const bool rdna23_cpu = strata::core::rdna23_cpu_active();
@@ -939,6 +988,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
     static const int mt_min = [] { const char* e = std::getenv("STRATA_IQ_MT_MIN"); return e ? std::atoi(e) : 2; }();
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
+    if (f.d_type == 143) {   // Scion PTQ1_0 down rows: the dedicated CPU kernel
+        ptq1_0_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
     // Both multi-token kernels below are /arch:AVX2 translation units (kq_avx2.cpp and iq_avx2.cpp),
     // so a CPU without AVX2 has to reach ggml-cpu's vec_dot instead - same reasoning as the gate/up
     // rows above, where `avx512` tested cpu_avx512_ok() and `avx2` did not.

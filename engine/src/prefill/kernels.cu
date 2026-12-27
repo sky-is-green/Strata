@@ -4222,11 +4222,13 @@ __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__
     q[i] = qf[CompiledQsaQueryRows::query_offset(i)];
 }
 __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
-                                 int64_t n, int64_t ld16) {
+                                 float* __restrict__ o32, int64_t n, int64_t ld16) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float gate = qf[CompiledQsaQueryRows::query_offset(i) + CompiledQsaQueryRows::head_dim];
-    o16[CompiledQsaQueryRows::output_offset(i, ld16)] = hf(a[i] * (1.0f / (1.0f + expf(-gate))));
+    const float g = a[i] * (1.0f / (1.0f + expf(-gate)));
+    if (o32 != nullptr) o32[i] = g;
+    o16[CompiledQsaQueryRows::output_offset(i, ld16)] = hf(g);
 }
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
@@ -6788,9 +6790,10 @@ void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     split_q_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(q_full, q, n);
     check("split_q");
 }
-void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16) {
+void gate_attn(const float* attn, const float* q_full, uint16_t* out16, float* out32, int64_t T, void* stream,
+               int64_t ld16) {
     const int64_t n = CompiledQsaQueryRows::elements(T);
-    gate_attn_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, n,
+    gate_attn_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, out32, n,
                                                                       CompiledQsaQueryRows::output_stride(ld16));
     check("gate_attn");
 }

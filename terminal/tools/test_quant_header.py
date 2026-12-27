@@ -34,6 +34,7 @@ WIDTH = {"uint8_t": (1, False), "int8_t": (1, True), "uint16_t": (2, False), "ui
 SPEC_LAYOUT = {
     "block_q1_0": (18, [("d", 0, 2), ("qs", 2, 16)]),
     "block_q2_0": (18, [("d", 0, 2), ("qs", 2, 16)]),
+    "block_ptq1_0": (28, [("qs", 0, 24), ("qh", 24, 2), ("d", 26, 2)]),
     "block_q4_0": (18, [("d", 0, 2), ("qs", 2, 16)]),
     "block_q4_1": (20, [("d", 0, 4), ("qs", 4, 16)]),
     "block_mxfp4": (17, [("e", 0, 1), ("qs", 1, 16)]),
@@ -146,7 +147,7 @@ class QuantHeader(unittest.TestCase):
     def test_the_static_asserts_hold_the_gguf_sizes(self):
         text = HEADER.read_text(encoding="utf-8")
         sizes = dict((n, int(b)) for n, b in re.findall(r"static_assert\(sizeof\((\w+)\) == (\d+),", text))
-        self.assertEqual(len(sizes), 27)
+        self.assertEqual(len(sizes), 28)
         for name, _defs, _qk, gguf, _fields, _note in GEN.BLOCKS:
             if gguf:
                 self.assertEqual(sizes[name], SQ.BLOCK[gguf][1], name)

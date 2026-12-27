@@ -28,7 +28,7 @@ import strata_quants as SQ  # noqa: E402
 
 # ---------------------------------------------------------------------------------------------------------------- the block layouts
 # The macros the structs use, with their values (for the size check below; the header writes the names).
-MACROS = {"QK_K": 256, "K_SCALE_SIZE": 12, "QK1_0": 128, "QK2_0": 64, "QK4_0": 32, "QK4_1": 32, "QK_MXFP4": 32, "QK_NVFP4": 64,
+MACROS = {"QK_K": 256, "K_SCALE_SIZE": 12, "QK1_0": 128, "QK2_0": 64, "QK_PTQ1_0": 128, "QK4_0": 32, "QK4_1": 32, "QK_MXFP4": 32, "QK_NVFP4": 64,
           "QK_NVFP4_SUB": 16, "QK5_0": 32, "QK5_1": 32, "QK8_0": 32, "QK8_1": 32, "IQ3S_N_SCALE": 4, "QK4_NL": 32}
 CSIZE = {"ggml_half": 2, "ggml_half2": 4, "uint8_t": 1, "int8_t": 1, "uint16_t": 2, "int16_t": 2, "float": 4}
 
@@ -45,6 +45,9 @@ BLOCKS = (
      (("ggml_half", "d", None), ("uint8_t", "qs", "QK1_0 / 8")), "1 bit per value and one scale"),
     ("block_q2_0", (("QK2_0", "64"),), "QK2_0", "Q2_0",
      (("ggml_half", "d", None), ("uint8_t", "qs", "QK2_0 / 4")), "Strata's 2-bit type: 2 bits per value and one scale"),
+    ("block_ptq1_0", (("QK_PTQ1_0", "128"),), "QK_PTQ1_0", "PTQ1_0",
+     (("uint8_t", "qs", "(QK_PTQ1_0 - 4*QK_PTQ1_0/64)/5"), ("uint8_t", "qh", "QK_PTQ1_0/64"), ("ggml_half", "d", None)),
+     "Scion PTQ1_0 (type 143): ternary at group size 128, five / four trits per byte in base 3, one fp16 scale"),
     ("block_q4_0", (("QK4_0", "32"),), "QK4_0", "Q4_0",
      (("ggml_half", "d", None), ("uint8_t", "qs", "QK4_0 / 2")), "4-bit values, one scale"),
     ("block_q4_1", (("QK4_1", "32"),), "QK4_1", "Q4_1",
@@ -212,7 +215,7 @@ PREAMBLE = """\
 // MIT licence, Copyright (c) 2023-2026 The ggml authors (licence text: engine/third_party/ggml/LICENSE). Derived: the block layouts of part 1 and the
 // codebooks of part 2 (iq2xxs_grid, iq2xs_grid, iq2s_grid, iq3xxs_grid, iq3s_grid, iq1s_grid, ksigns_iq2xs, kmask_iq2xs, kvalues_iq4nl and kvalues_fp4),
 // which are the GGUF formats as ggml/src/ggml-common.h defines them (about 1,490 of 1,910 lines). The generator, the surrounding
-// guards and the Strata-only layouts (Q2_0) are Copyright (c) 2026 Niko1221 and the Strata contributors, MIT.
+// guards and the Strata-only layouts (Q2_0, PTQ1_0) are Copyright (c) 2026 Niko1221 and the Strata contributors, MIT.
 
 // ============================================================================================================ part 1: block layouts
 #ifndef GGML_COMMON_DECL
@@ -306,7 +309,7 @@ typedef sycl::half2 ggml_half2;
 """
 
 # (QI / QR suffix, block-size macro, QR, spaced): QR = values per byte-position step, QI = 32-bit words of quants per block
-QIQR = (("1_0", "QK1_0", "1", None), ("2_0", "QK2_0", "1", None), ("4_0", "QK4_0", "2", True), ("4_1", "QK4_1", "2", True),
+QIQR = (("1_0", "QK1_0", "1", None), ("2_0", "QK2_0", "1", None), ("_PTQ1_0", "QK_PTQ1_0", "1", None), ("4_0", "QK4_0", "2", True), ("4_1", "QK4_1", "2", True),
         ("_MXFP4", "QK_MXFP4", "2", True), ("_NVFP4", "QK_NVFP4", "2", True), ("5_0", "QK5_0", "2", True), ("5_1", "QK5_1", "2", True),
         ("8_0", "QK8_0", "1", True), ("8_1", "QK8_1", "1", True), ("2_K", "QK_K", "4", False), ("3_K", "QK_K", "4", False),
         ("4_K", "QK_K", "2", False), ("5_K", "QK_K", "2", False), ("6_K", "QK_K", "2", False), ("2_XXS", "QK_K", "4", False),

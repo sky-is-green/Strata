@@ -173,6 +173,8 @@ public:
     bool prepare(int T, bool& no_vram, std::string& err, int64_t pos0 = 0);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
+    /// Diagnostics: row `t` of the last window's LM-head input (n_embd floats) to the host. Valid after run().
+    bool copy_head_input(int t, float* host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// Read-only access to the latest QSA layer's selected cell IDs [T, cap] on device (R9700 sparse drafter KV).
     const int32_t* qsa_sel_dev() const { return sel_; }
@@ -1096,6 +1098,8 @@ private:
     float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // Looped adapter GDN a/b LoRA scratch
     float *cd_omega_ = nullptr;                                          // Looped adapter per-token LoopCD omega [T]
 #endif
+    uint16_t* corr_t16_ = nullptr;                            // T * kLoraCorrMaxRank f16: correction rank scratch
+    uint16_t* corr_x16_ = nullptr;                            // T * max_in: the corrections' f16 rounding of x
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns

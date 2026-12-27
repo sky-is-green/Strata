@@ -164,6 +164,7 @@ bool batch_wide_commit_groups_enabled() {
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/corrections.hpp"
 #include "strata/core/ar_router_exact.hpp"
 #include "strata/core/qsa_topk_policy.hpp"
 #include "strata/kernels/shared_expert.hpp"
@@ -1723,6 +1724,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
 #endif
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
+        corr_t16_ = b.take<uint16_t>(T * (uint64_t) strata::kernels::kLoraCorrMaxRank);
+        corr_x16_ = b.take<uint16_t>(std::min<uint64_t>(T, (uint64_t) strata::kernels::kLoraCorrRoundRows) *
+                                      (uint64_t) max_in);
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
         // the q8_1 activations of one token group (or one column chunk of the head): at most kVerifyMaxT columns
@@ -3459,6 +3463,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!(batch_rec_ ? gdn_q_done : gdn_qfuse)) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
+                if (!corr_apply(*wt_, *g_, l, CorrSite::SsmOut, n, y_ + (size_t) tb * ZV, corr_x16_,
+                                corr_t16_ + (size_t) tb * strata::kernels::kLoraCorrMaxRank, bo_ + tb * N, cs, err))
+                    return false;
 #ifdef STRATA_WITH_LOOP
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
 #endif
@@ -4569,6 +4576,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (gate_quantized) il_ready = false;
                 else if (!qsa_gated_q8_done && !qsa_fused_gq) quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
+                if (!corr_apply(*wt_, *g_, l, CorrSite::AttnOutput, n, attn32_ + tb * NH * HD, corr_x16_,
+                                corr_t16_ + (size_t) tb * strata::kernels::kLoraCorrMaxRank, bo_ + tb * N, cs, err))
+                    return false;
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l)
                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
@@ -5486,6 +5496,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
+        if (!corr_apply(*wt_, *g_, l, CorrSite::FfnMoeOut, n, mixed_ + (size_t) tb * N, corr_x16_,
+                        corr_t16_ + (size_t) tb * strata::kernels::kLoraCorrMaxRank, bo_ + tb * N, cs, err))
+            return false;
 #ifdef STRATA_WITH_LOOP
         if (loop_on && loop_adapter().dual_coda)   // strata_dual_coda_loop_v1: mlp LoRA on the MoE's HC-mixed input, added to its output
             loop_lora_add_gated(mixed_ + (size_t) tb * N, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
@@ -10221,6 +10234,18 @@ bool Verifier::copy_logits(int t, float* host) const {
                       cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
+
+bool Verifier::copy_head_input(int t, float* host) const {
+#if defined(STRATA_GPU_METAL)
+    (void) t; (void) host;
+    return false;
+#else
+    if (next_ != nullptr) return next_->copy_head_input(t, host);   // the head is on the last stage
+    if (head_mixed_ == nullptr || host == nullptr || t < 0) return false;
+    return cudaMemcpy(host, head_mixed_ + (size_t) t * (size_t) g_->n_embd, (size_t) g_->n_embd * sizeof(float),
+                      cudaMemcpyDeviceToHost) == cudaSuccess;
+#endif
+}
 
 // ================================ PIPELINED WINDOWS (see verify.hpp) ================================
 //

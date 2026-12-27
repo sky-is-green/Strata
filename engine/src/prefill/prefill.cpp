@@ -107,6 +107,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/native_dense.hpp"
+#include "strata/core/corrections.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -1880,6 +1881,8 @@ struct Prefill::Impl {
     bool xn_f16 = false;   // Turing, BF16 on FP16 tensor cores: xn16 written as the FP16 values the GEMM would convert
     uint16_t *xn16_lo = nullptr, *lo16_lo = nullptr, *mixed_bf_lo = nullptr;   // bf16x2(): the BF16 GEMMs' low parts
     float* bo = nullptr;
+    uint16_t* corr_t16 = nullptr;            // T * kLoraCorrMaxRank f16: the correction branches' rank scratch
+    uint16_t* corr_x16 = nullptr;            // min(T, kLoraCorrRoundRows) * max_in: the corrections' f16 x scratch
     // GDN
     float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *hbuf = nullptr, *y = nullptr;
     uint16_t* y_h = nullptr;
@@ -3416,6 +3419,12 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.mixed_h = stable.take<uint16_t>(T * N, ok);
     // Embedding rows are dead after gr_broadcast on m.cs; subsequent half outputs use the same stream.
     m.bo = m.emb;
+    m.corr_t16 = o.take<uint16_t>(T * (size_t) strata::kernels::kLoraCorrMaxRank, ok);
+    {
+        const uint64_t corr_in = std::max({(uint64_t) g.n_embd, (uint64_t) g.ssm_value_dim,
+                                           (uint64_t) g.n_head * (uint64_t) g.head_dim});
+        m.corr_x16 = o.take<uint16_t>(std::min<uint64_t>(T, (uint64_t) strata::kernels::kLoraCorrRoundRows) * corr_in, ok);
+    }
     if (!hcr && bf16x2_hc(m.f16_io)) { m.xn16_lo = o.take<uint16_t>(T * D, ok); m.lo16_lo = o.take<uint16_t>(T * LR, ok); }
     if (bf16x2(m.f16_io)) m.mixed_bf_lo = o.take<uint16_t>(T * N, ok);
     m.steps_dev = o.take<int32_t>(T * strata::kernels::kStepCount, ok);
@@ -4569,10 +4578,11 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     if (gemm_dequant_side()) o.take<uint16_t>((size_t) gse, ok);   // STRATA_DEQUANT_SIDE: the second scratch
     auto f = [&](size_t n) { o.take<float>(n, ok); };
     // `carve`'s order, buffer for buffer: emb, R, xn, grs, xn16, lo, lo16, gated, inj, mixed, mixed_bf, mixed_h,
-    // bo aliases emb. This counted `xn` unconditionally (carve takes it only under STRATA_GR_UNFUSED) and never counted
-    // `grs`.  Net over-count T*(D-HC)*4 bytes: 42 MB at a 1024-token chunk, 252 MB (48 Q8_0 slots) at 6144 - the
-    // prompt path was told it had less room than it did.  Safe - the direction is over-estimating, and `take`
-    // still bounds-checks - but it under-sizes every loan, so every chunk the scan picks is one step smaller.
+    // bo aliases emb, then the corrections' t16/x16. This counted `xn` unconditionally (carve takes it only under
+    // STRATA_GR_UNFUSED) and never counted `grs`.  Net over-count T*(D-HC)*4 bytes: 42 MB at a 1024-token chunk,
+    // 252 MB (48 Q8_0 slots) at 6144 - the prompt path was told it had less room than it did.  Safe - the
+    // direction is over-estimating, and `take` still bounds-checks - but it under-sizes every loan, so every
+    // chunk the scan picks is one step smaller.
     if (ring_bytes_on()) {
         f(T * N); f(T * D);
 #if defined(STRATA_USE_HIP)
@@ -4605,6 +4615,12 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     if (!hcr) { o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok); f(T * D); }
     f(T * HC); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
     if (!compact && !emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless STRATA_EMB_REUSE_ACCOUNT=1
+    o.take<uint16_t>(T * (size_t) strata::kernels::kLoraCorrMaxRank, ok);
+    {
+        const uint64_t corr_in = std::max({(uint64_t) g.n_embd, (uint64_t) g.ssm_value_dim,
+                                           (uint64_t) g.n_head * (uint64_t) g.head_dim});
+        o.take<uint16_t>(std::min<uint64_t>(T, (uint64_t) strata::kernels::kLoraCorrRoundRows) * corr_in, ok);
+    }
     const bool f16_io = prompt_f16();   // the current device's mode (the stage's), as Prefill::init will decide it
     if (!hcr && bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
     if (bf16x2(f16_io)) o.take<uint16_t>(T * N, ok);
@@ -6825,11 +6841,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     if (!kva_state_only)   // KVA: the out projection feeds only the residual write and the MoE half
 #endif
+                    {
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y, gdn_y_bf16 ? m.y_h : nullptr)) return false;
+                        if (!core::corr_apply(*m.wt, g, l, core::CorrSite::SsmOut, T, m.y, m.corr_x16, m.corr_t16, m.bo, m.cs, err)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add_f16(m.y_h, (int) (ld_y ? ld_y : ZV), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kGdnOut, (int) T, m.cs);
-                    }
 #endif
+                    }
                     ++gdn_index;
                     if (kva_state_only) {
                         // the layer consumed no expert: its stream entries must still be released, or the issuer
@@ -7101,7 +7119,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                         // Keep selector launch boundaries and at least 128 rows
                         // for the same INT8 staged attention dispatch on the suffix.
-                        if (l==39 && ignored>0 && bound->prune && t0+nb<=ignored && T-t0-nb>=(wide_terminal ? 256 : 128)) {
+                        if (l==39 && ignored>0 && bound->prune && t0+nb<=ignored && T-t0-nb>=(wide_terminal ? 256 : 128) &&
+                            v.get("attn_output.weight.lora_a") == nullptr) {
                             pruned_rows=t0+nb;
                             continue;
                         }
@@ -7300,15 +7319,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // V dequantized from its q4_0 blocks to fp16 at gather)
                     static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    // The fused attention epilogue writes only the f16 o-projection input; a layer with an
+                    // attn_output correction also needs the post-gate value in f32, so it takes gate_attn.
+                    const bool corr_attn = v.get("attn_output.weight.lora_a") != nullptr;
                     bool qsa_o_bf16 = false;
 #ifdef STRATA_WITH_LOOP
-                    bool* const qsa_o_bf16_ptr = (!loop_on && ld_a == 0) ? &qsa_o_bf16 : nullptr;
+                    bool* const qsa_o_bf16_ptr = (!loop_on && ld_a == 0 && !corr_attn) ? &qsa_o_bf16 : nullptr;
 #else
-                    bool* const qsa_o_bf16_ptr = (ld_a == 0) ? &qsa_o_bf16 : nullptr;
+                    bool* const qsa_o_bf16_ptr = (ld_a == 0 && !corr_attn) ? &qsa_o_bf16 : nullptr;
 #endif
                     bool gated = false;
 #if defined(STRATA_USE_HIP)
-                    if (!old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
+                    if (!old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() && !corr_attn &&
                         qsa_o_bf16_ptr != nullptr && strata::core::r9700_pf_fast()) {
                         gated = qsa_prompt_attn_q4_r9700(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
                                                          m.attn_h, ld_a > 0 ? ld_a : ZV, T, p0 + T, m.attn, m.cs);
@@ -7341,7 +7363,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         strata::dispatch::Stats::get().note("terminal_prune_suffix");
                     }
                     if (!gated && !pruned_rows) {
-                        gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
+                        gated = !corr_attn && !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                                 strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
                                                                              m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs, qsa_o_bf16_ptr);
                     }
@@ -7373,8 +7395,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                     pt.mark(kPfQsa, cs);
-                    if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
+                    if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, corr_attn ? m.attn : nullptr, T, m.cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a, qsa_o_bf16 ? m.attn_h : nullptr)) return false;
+                    if (corr_attn && !core::corr_apply(*m.wt, g, l, core::CorrSite::AttnOutput, T, m.attn, m.corr_x16, m.corr_t16, m.bo, m.cs, err)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
 #endif
@@ -10036,6 +10059,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // traffic, 100% bit-exact for FP32 Dm). Check eligibility before running standalone moe_combine.
                     static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
                     const bool row_sd_on = use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off;
+                    const bool corr_moe = v.get("ffn_moe_out.weight.lora_a") != nullptr;
                     bool combine_deferred = false;
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                     {
@@ -10065,7 +10089,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             !ranges_overlap(m.xn16, xn16_bytes, m.w, (size_t) T * K * sizeof(float)) &&
                             !ranges_overlap(m.xn16, xn16_bytes, m.shared, (size_t) T * N * sizeof(float)) &&
                             !ranges_overlap(m.xn16, xn16_bytes, m.sg, (size_t) T * sizeof(float));
-                        combine_deferred = !peer_now && !dbg_nan && !dual_coda_m && !row_sd_on &&
+                        combine_deferred = !corr_moe && !peer_now && !dbg_nan && !dual_coda_m && !row_sd_on &&
                                            (!dm16_used || rows_cpu == 0) &&
                                            !m.xn16_lo && xn16_safe && pf_fuse_combine_write_on() && T >= 64 && fuse_m;
                     }
@@ -10080,8 +10104,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         else
                             moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
                                         row_sd_on ? m.row_sd : nullptr);   // (fz_staged_l: the fused kernels applied s_down already)
-                    }
-                    // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
+                        if (corr_moe && !core::corr_apply(*m.wt, g, l, core::CorrSite::FfnMoeOut, T, m.mixed, m.corr_x16, m.corr_t16, m.bo, m.cs, err)) return false;
+                    }                    // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
                     if (dbg_nan) {
                         cudaStreamSynchronize(m.cs);
                         auto bad = [&](const float* d, int64_t n) {
@@ -10972,6 +10996,18 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
     }
 #endif
     const core::ModelGeometry& g = *m.g;
+    // The layer-major walk has no correction hooks (the embedded Scion branches are applied by run_impl and the
+    // verify path only).  Refuse the walk rather than produce uncorrected logits; chunk-major handles the pack.
+    if (m.wt != nullptr) {
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const core::LayerView v(*m.wt, l);
+            if (v.get("ffn_moe_out.weight.lora_a") != nullptr || v.get("ssm_out.weight.lora_a") != nullptr ||
+                v.get("attn_output.weight.lora_a") != nullptr) {
+                why = "the embedded correction branches (no layer-major hooks)";
+                return 0;
+            }
+        }
+    }
     const core::OnDevice on_device(m.device);   // a layer split's later stage is sized on its own GPU
     // layer split (2026-10-24): each stage runs its own layers layer-major over the same super-chunk and hands the
     // super-chunk's rows to the next one (lm_prepare_chain); the peer GPU's expert share and the stage helper have
@@ -11363,6 +11399,14 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
     if (!impl_ || impl_->g == nullptr || impl_->wt == nullptr || impl_->ss == nullptr) return decline("prefill not initialized");
     const Impl& m = *impl_;
     const core::ModelGeometry& g = *m.g;
+    if (m.wt != nullptr) {
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const core::LayerView v(*m.wt, l);
+            if (v.get("ffn_moe_out.weight.lora_a") != nullptr || v.get("ssm_out.weight.lora_a") != nullptr ||
+                v.get("attn_output.weight.lora_a") != nullptr)
+                return decline("embedded correction branches");
+        }
+    }
     if (segs.size() < 2) return decline("fewer than 2 segments");
     if (next_ != nullptr || stage_lb_ != 0 || stage_le_ != g.n_layers) return decline("single-stage full-model only");
     if (hand_in_ != nullptr) return decline("chunk hand-off in use");
@@ -11932,7 +11976,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                         }
                     }
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, sl.n * kNHead, cs);
-                    if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, sl.n, cs, ld_a);
+                    if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, nullptr, sl.n, cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, sl.n, v.name("attn_output.weight"), err, 0, ld_a)) return false;
                     gr_write(R_s, m.bo, m.inj, HC, sl.n, cs);
                 }
@@ -13320,7 +13364,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             }
                         if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
                         pt.mark(kPfQsa, cs);
-                        if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+                        if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, nullptr, T, cs);
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, 0, qsa_o_bf16 ? m.attn_h : nullptr)) return false;
                         ++qsa_index;
                     } else {
