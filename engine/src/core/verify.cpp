@@ -4845,7 +4845,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
                                              (long long) max_t_ * K, cs, m_plan_err_);
                         plan_fused = true;
-                    } else {
+                    }
+#if defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    else if (ar_want_fused_plan && K == 12 && n <= 8) {
+                        route_and_plan_256x12(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+                                              hits_.d_res + l * g.n_expert, (int) g.n_expert, hits_.cache_base, slot_off_d_,
+                                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
+                                              (long long) max_t_ * K, cs, m_plan_err_);
+                        plan_fused = true;
+                    }
+#endif
+                    else {
                         native_router_topk_logits_k(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, (int) K, cs);
                     }
                 } else

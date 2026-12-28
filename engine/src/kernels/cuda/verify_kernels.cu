@@ -21,6 +21,7 @@
 #include "strata/kernels/gfx_arch.hpp"   // #3264: the gfx12 test of the multi-block head ops
 #include "strata/kernels/pdl.hpp"
 
+#include <cfloat>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -3003,7 +3004,7 @@ inline int resident_plan_fast_mode() {
 }
 #endif
 template <int NT, bool AllowPartial = false>
-__global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+__device__ __forceinline__ void resident_plan_body(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
                                      uint32_t ring, volatile uint32_t* plan_err) {
@@ -3115,6 +3116,14 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
             *skip = ring;
         }
     }
+}
+
+template <int NT, bool AllowPartial = false>
+__global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+                                     int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
+                                     long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
+                                     uint32_t ring, volatile uint32_t* plan_err) {
+    resident_plan_body<NT, AllowPartial>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, skip, ring, plan_err);
 }
 
 #if defined(STRATA_Q4_OPT)
@@ -5272,6 +5281,74 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
 }
 #elif defined(STRATA_Q4_OPT)   // HIP: fused route_and_plan_256x8 on the R9700 (t1 + w64 LPT / vsort) and on the other wave32 cards
                                 // q4_opt_enabled() switches on (t1 / m4 / m8 / w64, as on CUDA); the router_gemv kernels are CUDA-only
+#if !defined(STRATA_HIP_GFX906)
+// q4_lite top-12 router (256 experts) fused with the all-resident plan in one launch:
+// 4 warps run the top-12-on-logits softmax (one warp per token, up to 8 tokens), then the
+// 128-thread block runs the same plan body as resident_plan_kernel<128,false>.
+// Same ids and weights as native_router_topk_logits_k(..., 12, ...), same plan as resident_plan().
+__global__ void __launch_bounds__(128) route_and_plan_256x12_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                                                    float* __restrict__ weights, int n_tok,
+                                                                    const int32_t* __restrict__ res, int n_expert,
+                                                                    const uint8_t* cache_base,
+                                                                    const unsigned long long* slot_off, long long blob,
+                                                                    int32_t* __restrict__ pl, long long capx,
+                                                                    volatile uint32_t* plan_err) {
+    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
+    for (int tk = warp; tk < n_tok; tk += 4) {
+        const float* lg = logits + (size_t) tk * 256;
+        int32_t* id = ids + (size_t) tk * 12;
+        float* wt = weights + (size_t) tk * 12;
+        float values[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            values[i] = lg[lane + i * 32];
+            if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        }
+        float sel_logit = -FLT_MAX, top0_logit = -FLT_MAX;
+#pragma unroll
+        for (int rank = 0; rank < 12; ++rank) {
+            float best = values[0];
+            int expert = lane;
+#pragma unroll
+            for (int i = 1; i < 8; ++i)
+                if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+                const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+            }
+            if (rank == 0) top0_logit = best;
+            if ((expert & 31) == lane) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    if (lane + i * 32 == expert) values[i] = -INFINITY;
+                id[rank] = expert;
+            }
+            if (rank == lane) sel_logit = best;
+        }
+        const float w_raw = (lane < 12) ? expf(sel_logit - top0_logit) : 0.0f;
+        float selected_sum = w_raw;
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
+        selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
+        if (lane < 12) wt[lane] = w_raw / selected_sum;
+    }
+    __threadfence_block();
+    __syncthreads();
+    resident_plan_body<128, false>(ids, n_tok * 12, 12, res, n_expert, cache_base, slot_off, blob, pl, capx,
+                                   (uint32_t*) nullptr, 0u, plan_err);
+}
+void route_and_plan_256x12(const float* logits, int32_t* ids, float* weights, int n_tok,
+                           const int32_t* res_layer, int n_expert, const uint8_t* cache_base,
+                           const unsigned long long* slot_off, long long blob, int32_t* plan,
+                           long long capx, void* stream, uint32_t* plan_err) {
+    cudaStream_t st = (cudaStream_t) stream;
+    route_and_plan_256x12_kernel<<<1, 128, 0, st>>>(logits, ids, weights, n_tok, res_layer, n_expert, cache_base,
+                                                    slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+    check("route_and_plan_256x12");
+}
+#endif
 void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int64_t, const int32_t*,
                             float*, int32_t*, float*, int32_t*, int32_t*, int, float*, void*, void*) {}
 bool route_and_plan_256x8_supported() {
