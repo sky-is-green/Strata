@@ -46,7 +46,9 @@ again; `--no-start` prepares only.
 Common options: `--context N` (default 32768), `--port N` (default 8080),
 `--models-dir DIR` (use files you already downloaded), `--draft-vocab en|cjk`
 (default `en`), `--engine PATH` (reuse a `q4_facet` binary), `--no-loop`,
-`--vision cpu|off` (default `cpu`), `--vision-tokens N` (default 300).
+`--vision cpu|off` (default `cpu`), `--vision-tokens N` (default 300),
+`--expert-cache N|auto` (resident experts in VRAM; default `auto`; `5376` is
+the measured 12 GB-card profile below).
 
 Vision reads the released `Facet-Qwen4-35B-A4B-mmproj-F16.gguf` through
 `strata-vision` on the CPU (no VRAM cost) and is enabled with a bare `--vision`
@@ -70,10 +72,35 @@ noisy.
 | stock (`loop_passes=1`) | 2258 tok/s (2.0 s) | 176-192 tok/s | 193-242 tok/s (avg ~202) |
 | loop T=2 (`loop_passes=2`) | 1631 tok/s (2.6 s) | 110-111 tok/s | 87-149 tok/s (avg ~129) |
 
+### 12 GB VRAM profile
+
+`./strata-setup --expert-cache 5376` (or add `--expert-cache 5376` to the run
+config in place of `auto`) fits the release small point on a 12 GB card with
+the default 32K context and int8 KV. Experts outside the cache are computed by
+the CPU miss pool from the `--mmap-experts` mapping; the PLE table stays on
+host/SSD.
+
+Measured on the 20 GB RX 7900 XT by capping the cache with the same engine and
+config (used = 20480 MiB minus the engine's "VRAM free with everything loaded"):
+
+| `--expert-cache` | cache GiB | VRAM used | 4K prompt prefill | long-prompt decode |
+|---:|---:|---:|---:|---:|
+| 10240 (`auto`, 20 GB card) | 8.98 | 15020 MiB (14.7 GiB) | 2258 tok/s | 176-192 tok/s |
+| 6144 | 5.39 | 11340 MiB (11.07 GiB) | 1792 tok/s | 91.6 tok/s |
+| **5376 (12 GB profile)** | **4.72** | **10650 MiB (10.40 GiB)** | **1835 tok/s** | **92.6 tok/s** |
+| 4608 | 4.04 | 9960 MiB (9.73 GiB) | 1808 tok/s | 89.6 tok/s |
+
+- 5376 slots leaves about 1.6 GiB headroom on a 12 GiB card at the default
+  32K int8 KV; 6144 slots peaks at ~11.1 GiB and leaves ~0.9 GiB.
+- The CPU miss pool runs 8 workers at 52.5% resident experts; the 4K prompt
+  prefill keeps its CPU share (chunks up to 3072 tokens).
+- Long-prompt decode is one 46-token completion after a 4,194-token prompt;
+  host VmHWM during a 16K-context request is ~11.3 GiB with `--mmap-experts`.
+
 For comparison, the model card's Loom v1.0.1 numbers on the same card are
 2069 tok/s prompt and 70.3 tok/s decode at 16K f16 KV (and 114.7 tok/s decode
-with MTP n=2, 16K, 512 generated tokens), with 78.4 tok/s MTP off. Loom's 12 GB
-ship profile also relies on MTP n=2.
+with MTP n=2, 16K, 512 generated tokens), with 78.4 tok/s MTP off. The 12 GB
+profile above replaces the earlier Loom 12 GB profile on Strata.
 
 Frozen strong-gate AIME-30 screen (first 30 items of
 `facet-repo/eval/qwen4-hard-v1/reasoning.jsonl`, 32K cap, xhigh, temperature
@@ -117,6 +144,64 @@ Useful runtime facts:
   512x512 red square sent through `/v1/chat/completions` as an `image_url`
   data URL answered `red` (292 prompt tokens, 2 completion tokens).
   `--vision-tokens` controls the per-picture token cap.
+
+## Context scaling (2026-12-28)
+
+One RX 7900 XT 20 GB, one request per point, prompt at ~85% of the context
+(WikiText-2 train text), 16 generated tokens, temperature 0, fast RDNA3 mode,
+in-file MTP `--spec 8`, English draft vocabulary, `--mmap-experts --ple-io
+direct --conversation-cache-mib 0 --kv-grow`, run with `--max-context 1048576`
+and `STRATA_KV_AUTO_RESIDENT=0` (K/V grows in VRAM; the expert cache gives
+slots back as context grows; no host K/V streaming). The 1M point uses
+`--kv q4_0`; the smaller points use `--kv int8`.
+
+| ctx | KV | prompt tokens | prefill tok/s | decode tok/s | resident experts | VRAM used |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| 16K | int8 | 13,949 | 2,698 (5.2 s) | 90.3 | 10,240 | ~16.6 GiB |
+| 64K | int8 | 55,728 | 2,864 (19.5 s) | 91.2 | 9,570 | ~16.6 GiB |
+| 128K | int8 | 111,434 | 2,944 (37.9 s) | 66.0 | 8,635 | ~16.6 GiB |
+| 256K | int8 | 222,845 | 2,645 (84.3 s) | 48.0 | 6,698 | ~16.6 GiB |
+| 512K | int8 | 445,667 | 2,437 (182.9 s) | 49.9 | 2,958 | ~16.6 GiB |
+| 1M | q4_0 | 891,312 | 1,635 (545.3 s) | 39.0 | 2,223 | ~16.5 GiB |
+
+- Prefill is 2.4-2.9k tok/s through 512K and 1,635 tok/s at 1M; decode with 16
+  generated tokens falls from ~90 tok/s at 16-64K to ~50 at 256-512K and 39.0
+  at 1M as QSA/indexer work grows and fewer experts stay cached.
+- VRAM used stays ~16.5 GiB (3.5 GiB free on the 20 GB card): `--kv-grow`
+  remaps expert-cache slots into K/V (10,240 -> 2,958 at 512K int8 -> 2,223 at
+  1M q4_0) instead of adding VRAM. Host VmHWM peaks ~11.9 GiB.
+- Without `--kv-grow`, the engine's auto K/V spill chooses host K/V streaming
+  (65,536 VRAM cells plus host pinned K/V); that configuration was not used
+  for the table above.
+- Artifacts: `bench/ctx-int8.json`, `bench/ctx-q4-1m.json`,
+  `server-ctx-int8.log`, `server-ctx-q4.log`.
+
+## Serving concurrency (2026-12-28)
+
+`--batch 4 --prompt-cache 0` on the fast-en-spec8 config (loop adapter off;
+`--batch` does not take the loop adapter yet), int8 KV, 32K max context, all
+10,240 experts cached (the four slot sessions take 1.69 GiB; 4216 MiB free
+VRAM with everything loaded). Streaming client, unique WikiText-2 prompts at
+80% of the per-slot context, 128 output tokens, temperature 0:
+
+| per-slot ctx | concurrency | median TTFT | span | steady decode/request | aggregate |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16K | 1 | 5.4 s | 6.3 s | 152 tok/s | 152 tok/s |
+| 16K | 2 | 10.2 s | 16.6 s | 78 tok/s (73-83) | 146 tok/s |
+| 16K | 4 | 18.5 s | 29.5 s | 56 tok/s (49-65) | 196 tok/s |
+| 32K | 1 | 10.4 s | 11.2 s | — | — |
+| 32K | 2 | 18.2 s | 29.0 s | — | — |
+| 32K | 4 | 33.4 s | 49.8 s | — | — |
+
+- TTFT grows roughly linearly with concurrency (serialized prompt reads; the
+  16K prompt is ~13.1k tokens, the 32K prompt ~26.2k tokens).
+- Decode pauses while another slot's prompt is being read; the steady
+  decode/request and aggregate figures are from a short 72-token-prompt test
+  with all slots active (128 tokens each: 152.2 tok/s at 1, 77.8 at 2,
+  55.7 at 4). Long-prompt per-request server averages include those pauses
+  (9-23 tok/s for paused requests, 95-97 tok/s for the last clean one).
+- Artifacts: `bench/stream16.json`, `bench/stream32.json`, `bench/conc16.json`,
+  `bench/conc32.json`, `bench/conc-short.json`, `server-stream*.log`.
 
 ## Full model card
 

@@ -17,6 +17,7 @@ SIZE="small"
 DATA_DIR="$ROOT/facet-data"
 MODELS_DIR=""
 CTX="32768"
+EXPERT_CACHE="auto"
 PORT="8080"
 LOOP="off"
 VISION="cpu"
@@ -53,6 +54,8 @@ Options:
   --data-dir DIR         Prepared files, downloads and config (default: ./facet-data)
   --models-dir DIR       Folder holding the HF model files (default: <data-dir>/models)
   --context N            Context length in tokens (default: 32768)
+  --expert-cache N       Resident experts in VRAM (default: auto; 5376 is the
+                         measured 12 GB-card profile, ~10.4 GiB VRAM at 32K)
   --port N               Server port (default: 8080)
   --loop                 Load the Qwen4-35B-A3B-Loop adapter (T=2, thinking)
   --no-loop              Run stock single-pass (default)
@@ -69,6 +72,7 @@ Options:
 Examples:
   ./strata-setup --size small
   ./strata-setup --size quality --context 65536 --loop
+  ./strata-setup --expert-cache 5376   # 12 GB VRAM profile (~10.4 GiB used)
   ./strata-setup --vision off          # text only
   ./strata-setup --no-start            # prepare only, then run again to start
 EOF
@@ -80,6 +84,7 @@ while [ $# -gt 0 ]; do
     --data-dir) [ $# -ge 2 ] || die "--data-dir needs a value"; DATA_DIR="$2"; shift 2 ;;
     --models-dir) [ $# -ge 2 ] || die "--models-dir needs a value"; MODELS_DIR="$2"; shift 2 ;;
     --context) [ $# -ge 2 ] || die "--context needs a value"; CTX="$2"; shift 2 ;;
+    --expert-cache) [ $# -ge 2 ] || die "--expert-cache needs a value"; EXPERT_CACHE="$2"; shift 2 ;;
     --port) [ $# -ge 2 ] || die "--port needs a value"; PORT="$2"; shift 2 ;;
     --loop) LOOP="on"; shift ;;
     --no-loop) LOOP="off"; shift ;;
@@ -121,6 +126,11 @@ case "$VISION" in
 esac
 case "$VISION_TOKENS" in
   ''|*[!0-9]*) die "--vision-tokens must be a positive whole number" ;;
+esac
+case "$EXPERT_CACHE" in
+  auto) ;;
+  ''|*[!0-9]*) die "--expert-cache must be a whole number or auto" ;;
+  *) [ "$EXPERT_CACHE" -gt 0 ] || die "--expert-cache must be positive" ;;
 esac
 
 DATA_DIR="$(mkdir -p "$DATA_DIR" && cd "$DATA_DIR" && pwd)"
@@ -277,7 +287,7 @@ args = [
     "--native-dense-gguf", trunk,
     "--ple-gguf", table,
     "--expert-profile", profile,
-    "--expert-cache", "auto",
+    "--expert-cache", expert_cache,
     "--prefill", "4096",
     "--max-context", ctx,
     "--kv", "int8",
