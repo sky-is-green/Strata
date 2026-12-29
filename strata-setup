@@ -107,8 +107,8 @@ case "$SIZE" in
     BODY_BYTES="12853803360"
     ;;
   quality)
-    BODY_NAME="Facet-Qwen4-35B-A4B-quality-IQ2_S-IQ3_XXS.gguf"
-    BODY_BYTES="15000906080"
+    BODY_NAME="Facet-Qwen4-35B-A4B-quality-IQ2_S-IQ3_S-IQ3_XXS.gguf"
+    BODY_BYTES="14996171104"
     ;;
   *) die "--size must be small or quality" ;;
 esac

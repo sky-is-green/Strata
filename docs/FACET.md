@@ -111,13 +111,17 @@ Frozen strong-gate AIME-30 screen (first 30 items of
 | Loom small (stored reference) | 20/30 | 4 | 11,646 | 109.9 min |
 | **Strata stock** (`loop_passes=1`) | **21/30** | 0 | 11,431 | **29.7 min** |
 | **Strata loop T=2** (`loop_passes=2`) | **21/30** | 0 | 11,998 | **47.3 min** |
+| **Strata D3 quality, stock** | **23/30** | 0 | 10,187 | **27.3 min** |
 
 Strata stock vs stored Loom small: 7 item flips (3 Loom-only, 4 Strata-only),
 McNemar p=1.0. Strata loop T=2 vs stock: 6 flips (3 each), p=1.0, zero caps in
 both. These are temperature-1.0 samples, so item flips include sampling noise;
-the consistent difference is wall time, throughput and zero 32K caps. Quality
-uses the same `q4_facet` path; the measurements above are for the released
-small body.
+the consistent difference is wall time, throughput and zero 32K caps. D3 is
+the quality point (2026-12-29; `Facet-Qwen4-35B-A4B-quality-IQ2_S-IQ3_S-IQ3_XXS.gguf`)
+and ran the full strong gate through the same `q4_facet` path: AIME-30 23/30
+(0 caps, 27.3 min), MATH-500-100 98/100, GPQA-198 176/198, reasoning100
+86/100, IFEval 448/467 effective, Vision150 137/150, PPL test 7.3003; see
+facet-repo `docs/strong-gate.md`. The rows above are otherwise the small body.
 
 Useful runtime facts:
 
